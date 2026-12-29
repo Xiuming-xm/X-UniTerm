@@ -1,0 +1,31 @@
+plugins {
+    id "fabric-loom"
+}
+
+def idp = { String key -> gradle.ext.identity.getProperty(key) }
+
+base {
+    archivesName = "${idp('mod_id')}-${minecraft_version}-fabric"
+}
+
+def modMenuJar = file("../../../../.X-Core/_libs/modmenu-" + (minecraft_version == '1.21.11' ? '17.0.1' : '11.0.5') + "-mojmap.jar")
+
+dependencies {
+    minecraft "com.mojang:minecraft:${minecraft_version}"
+    mappings loom.officialMojangMappings()
+    modImplementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+
+    modImplementation "com.xiuming:xcore-${minecraft_version}-fabric:${xcore_version}"
+
+    compileOnly "net.fabricmc:sponge-mixin:0.15.2+mixin.0.8.7"
+
+    compileOnly files(modMenuJar)
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching(["fabric.mod.json"]) {
+        expand "version": project.version
+    }
+}

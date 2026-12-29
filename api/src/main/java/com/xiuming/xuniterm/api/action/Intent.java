@@ -1,0 +1,12 @@
+package com.xiuming.xuniterm.api.action;
+
+public enum Intent {
+    TAKE_ALL_TO_CURSOR,
+    TAKE_HALF_TO_CURSOR,
+    SHIFT_TAKE_ALL_TO_INVENTORY,
+    SHIFT_TAKE_HALF_TO_INVENTORY,
+    PLACE_ALL_FROM_CURSOR,
+    PLACE_ONE_FROM_CURSOR,
+    RETURN_CURSOR_TO_INVENTORY,
+    HIGHLIGHT_ONLY
+}

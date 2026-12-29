@@ -1,0 +1,31 @@
+plugins {
+    id "java"
+}
+
+def idp = { String key -> gradle.ext.identity.getProperty(key) }
+
+base {
+    archivesName = "${idp('mod_id')}-${minecraft_version}-neoforge"
+}
+
+def xcoreRoot = file("../../../../.X-Core")
+def sharedLibs = fileTree(dir: file("${xcoreRoot}/_libs"), include: ["*.jar"],
+        exclude: ["minecraft-*.jar", "datafixerupper-*.jar", "neoforge-*.jar", "forge-*.jar", "modmenu-*.jar"])
+def dfuJar = file("${xcoreRoot}/_libs/datafixerupper-9.0.19.jar")
+def neoForgeJar = file("${xcoreRoot}/_libs/neoforge-${neoforge_version}-universal.jar")
+
+dependencies {
+    compileOnly files(file("${xcoreRoot}/_libs/minecraft-${minecraft_version}-mojmap.jar"))
+    compileOnly files(dfuJar)
+    compileOnly files(neoForgeJar)
+    compileOnly files(sharedLibs)
+    compileOnly "net.fabricmc:sponge-mixin:0.15.4+mixin.0.8.7"
+    implementation "com.xiuming:xcore-${minecraft_version}-neoforge:${xcore_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching(["META-INF/neoforge.mods.toml"]) {
+        expand "version": project.version
+    }
+}

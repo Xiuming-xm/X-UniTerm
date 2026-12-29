@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "xuniterm",
+  "version": "${version}",
+  "name": "X-UniTerm",
+  "description": "纯客户端容器终端：小/大终端、附近容器索引、隐形开箱取存、整理、虚拟合成与可选兼容。",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.xiuming.xuniterm.fabric.XUniTermFabric"
+    ]
+  },
+  "mixins": [
+    "xuniterm.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": ">=1.20.1 <1.20.2",
+    "fabric-api": "*",
+    "xcore": ">=0.21.1"
+  }
+}

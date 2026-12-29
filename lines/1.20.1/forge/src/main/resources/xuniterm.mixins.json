@@ -1,0 +1,22 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.xiuming.xuniterm.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "client": [
+    "LocalPlayerCloseGuardMixin",
+    "ClientPacketListenerMixin",
+    "LocalPlayerPositionMixin",
+    "EmiApiMixin",
+    "EmiFillButtonMixin",
+    "EmiPlayerInventoryMixin",
+    "JeiTransferButtonMixin",
+    "JeiTransferControllerMixin",
+    "ScreenOverlayMixin",
+    "ContainerOverlayMixin",
+    "ContainerInputLockMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 0
+  }
+}

@@ -1,0 +1,2635 @@
+package com.xiuming.xuniterm.client;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import com.xiuming.xcore.client.GuiDraw2D;
+import com.xiuming.xcore.client.KeyBinds;
+import com.xiuming.xcore.gui.GuiTheme;
+import com.xiuming.xuniterm.api.craft.CraftInput;
+import com.xiuming.xuniterm.api.craft.CraftPlan;
+import com.xiuming.xuniterm.api.craft.CraftRecipe;
+import com.xiuming.xuniterm.api.screen.ScreenPolicy;
+import com.xiuming.xuniterm.api.sort.TerminalSortMode;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
+import net.minecraft.client.input.CharacterEvent;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.resources.sounds.SimpleSoundInstance;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.chat.Component;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.CraftingMenu;
+import net.minecraft.world.inventory.InventoryMenu;
+import net.minecraft.world.inventory.Slot;
+import net.minecraft.world.item.ItemStack;
+
+/**
+ * X-UniTerm 终端（大/小共用同一实现）：搜索/补全/收藏/排序/过滤/可达性灰显、真实菜单槽位映射、
+ * 即时指针视觉反馈、背包 Shift+滑动批量存入、真实 2×2/3×3 合成格（物品栏右侧）与盔甲/副手排版。
+ */
+public final class UniTermScreen extends Screen {
+    private static String lastQuery = "";
+    private static String lastMiniQuery = "";
+    private static CraftRecipe pendingCraftRecipe;
+    private static final int CELL = 18;
+    private static final int PAD = 6;
+    private static final int RAIL_BTN = 18;
+    private static final int RAIL_GAP = 4;
+    private static final int SCROLL_W = 6;
+    private static final int ARROW_W = 10;
+    private static final int SIDE_GAP = 9;
+    private static final int ARMOR_GAP = 4;
+    private static final int AVATAR_COLS = 3;
+    private static final int SIDE_CRAFT_GAP = 10;
+    private static final int CRAFT_OUTPUT = CELL;
+    private static final int BTN_W = 48;
+    private static final int BTN_H = 14;
+
+    /** 终端取物的即时视觉指针：真实指针尚未交接前先画幽灵图标，避免“延迟到背包再到指针”的体感。 */
+    private static ItemStack ghostCursor = ItemStack.EMPTY;
+    private static String ghostIdentity = "";
+    private static int ghostSubtract;
+    private static long ghostSince;
+
+    private final boolean mini;
+    private Screen parent;
+    private EditBox search;
+    private List<TerminalEntry> entries = List.of();
+    private List<ContainerRecord> containers = List.of();
+    private ContainerRecord selected;
+    private List<String> tabCandidates = List.of();
+    private String tabBase = "";
+    private int tabIndex;
+    private String completionStatus = "";
+    private boolean settingValue;
+    private boolean queryDirty;
+    private boolean rescanRequested;
+    private int scrollRow;
+    private int refreshTicks;
+    private int hovered = -1;
+    private TerminalEntry lastHoveredEntry;
+    private ItemStack hoveredStack = ItemStack.EMPTY;
+    private final List<String> hoveredExtraLines = new ArrayList<>();
+
+    private int panelX;
+    private int panelY;
+    private int panelW;
+    private int panelH;
+    private int railW;
+    private int railX;
+    private int scrollX;
+    private int cell;
+    private int cols = 9;
+    private int rows = 3;
+    private int gridX;
+    private int gridY;
+    private int gridW;
+    private int contentW;
+    private int lowerX;
+    private int invX;
+    private int invY;
+    private int dollY;
+    private int avatarX;
+    private int avatarY;
+    private int sideColX;
+    private int craftGridX;
+    private int craftGridY;
+    private int craftOutputX;
+    private int craftOutputY;
+    private int craftSize = 2;
+    private Rect rectSearch;
+    private Rect rectCollapse;
+    private Rect rectClose;
+    private Rect rectTitle;
+    private Rect rectResize;
+    private Rect rectCraftProduct;
+    private Rect rectScroll;
+    private boolean scrolling;
+    private int visibleRows;
+    private boolean overlayAttached;
+    private Screen overlayHost;
+    private boolean searchCapture;
+    private boolean pendingSearchFocus;
+    private final Map<String, Rect> buttons = new HashMap<>();
+    private final Map<String, String> buttonLabels = new HashMap<>();
+    private final Map<String, Integer> buttonSlots = new HashMap<>();
+
+    // X-Core 风格过滤/排序小窗：枚举下拉 + 布尔开关
+    private boolean filterOpen;
+    private int filterX = -1;
+    private int filterY = -1;
+    private boolean filterDragging;
+    private int filterDragDx;
+    private int filterDragDy;
+    private String filterDropId;
+    private Rect filterDropRect;
+    private final Map<String, Rect> filterRows = new HashMap<>();
+    private static final int FILTER_W = 250;
+    private static final int FILTER_H = 186;
+
+    private boolean draggingPanel;
+    private boolean resizingPanel;
+    private int dragDx;
+    private int dragDy;
+    private int resizeStartCols;
+    private int resizeStartRows;
+    private int resizeStartX;
+    private int resizeStartY;
+    private String lastAction = "";
+    private long lastActionMs;
+
+    // 从背包/终端条目/工作台格拖入工作台格
+    private boolean invPress;
+    private boolean invDrag;
+    private double invPressX;
+    private double invPressY;
+    private int invPressMenuSlot = -1;
+    private int invPressCraftCell = -1;
+    private int invPressButton;
+    private boolean invPressShift;
+    private TerminalEntry invPressEntry;
+    private ItemStack invPressIcon = ItemStack.EMPTY;
+
+    // 背包 Shift+左键滑动：划过的每一格批量存入；单击存入单格。全标准 PICKUP，绝不使用 QUICK_MOVE
+    private boolean shiftDrag;
+    private final LinkedHashSet<Integer> shiftSlots = new LinkedHashSet<>();
+    // 背包普通拖动：经过的槽位（松手时按 左键均分 / 右键每格 1 个 拆分，玩家背包为真实槽位）
+    private final LinkedHashSet<Integer> backpackDragSlots = new LinkedHashSet<>();
+    // 指针已有物品时按住拖动：左键在划过的槽位间均分、右键每格 1 个（原版拖动语义）
+    private boolean pointerDrag;
+    private int pointerDragButton;
+    private boolean pointerDragMoved;
+    private int pointerDownGridIndex = -1;
+    private final LinkedHashSet<Integer> pointerDragMenuSlots = new LinkedHashSet<>();
+    private final LinkedHashSet<Integer> pointerDragEntries = new LinkedHashSet<>();
+    // 最近一次鼠标位置（键盘原版槽位动作按悬停槽位判定）与双击收集判定
+    private double lastMouseX = -1.0D;
+    private double lastMouseY = -1.0D;
+    private int lastInvClickSlot = -1;
+    private long lastInvClickMs;
+
+    // 工作台格绑定与真实合成状态
+    private boolean craftTableAvailable;
+    private BlockPos craftTablePos;
+    private String craftStatus = "";
+    private CraftGridModel.Match craftMatch;
+
+    private record Rect(int x, int y, int w, int h) {
+        boolean hit(double mx, double my) {
+            return mx >= x && mx < x + w && my >= y && my < y + h;
+        }
+    }
+
+    public UniTermScreen(Screen parent) {
+        this(parent, false);
+    }
+
+    public UniTermScreen(Screen parent, boolean mini) {
+        super(Component.translatable(mini ? "xuniterm.mini.title" : "xuniterm.ui.title"));
+        this.parent = parent;
+        this.mini = mini;
+    }
+
+    public boolean isMini() { return mini; }
+
+    @Override
+    public boolean isPauseScreen() { return false; }
+
+    private Screen modalParent() {
+        return overlayAttached && parent != null ? parent : this;
+    }
+
+    private void openModal(Screen next) {
+        if (overlayAttached) {
+            MiniTerminalOverlay.prepareModal(this.parent);
+        } else {
+            blurSearch();
+        }
+        this.minecraft.setScreen(next);
+    }
+
+    public static void open(Minecraft mc) {
+        open(mc, false);
+    }
+
+    public static void openMini(Minecraft mc) {
+        open(mc, true);
+    }
+
+    public static void open(Minecraft mc, boolean mini) {
+        if (mc == null || mc.screen instanceof UniTermScreen) return;
+        if (mini && !MiniTerminalOverlay.testEnabled()) return;
+        clearGhost();
+        ScreenRestorer.capture(mc);
+        RecipeViewerBridge.setTerminalContext(true);
+        XutLog.debug("terminal open mini=" + mini + " parent=" + (mc.screen == null ? "null" : mc.screen.getClass().getName()));
+        mc.setScreen(new UniTermScreen(mc.screen, mini));
+    }
+
+    // ---------------- 真叠加层生命周期 ----------------
+
+    public void attachOverlay(Minecraft mc, AbstractContainerScreen<?> container) {
+        this.overlayAttached = true;
+        this.overlayHost = container;
+        this.parent = container;
+        // 1.21.11 的 minecraft/font 在 Screen 构造时已是 final，无需也不能再次赋值。
+        this.width = container.width;
+        this.height = container.height;
+        if (this.search == null) {
+            this.init();
+        } else {
+            this.layout();
+        }
+    }
+
+    public void detachOverlay() {
+        this.overlayAttached = false;
+        this.overlayHost = null;
+        this.blurSearch();
+    }
+
+    public void reflowOverlay(int width, int height) {
+        this.width = width;
+        this.height = height;
+        this.layout();
+    }
+
+    public void placeOverlay(int x, int y) {
+        this.panelX = x;
+        this.panelY = y;
+        this.layout();
+    }
+
+    public void overlayTick() { this.tick(); }
+
+    public void renderOverlay(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        this.render(gg, mouseX, mouseY, partialTick);
+    }
+
+    public int overlayWidth() {
+        return this.overlayHost != null ? this.overlayHost.width : this.width;
+    }
+
+    public int overlayHeight() {
+        return this.overlayHost != null ? this.overlayHost.height : this.height;
+    }
+
+    public int overlayPanelWidth() { return this.panelW; }
+    public int overlayPanelHeight() { return this.panelH; }
+    public Screen hostScreen() { return this.overlayHost != null ? this.overlayHost : this.parent; }
+    public boolean isOverlayAttached() { return this.overlayAttached; }
+    public boolean isSearchFocused() { return this.search != null && this.search.isFocused(); }
+    public EditBox searchBox() { return this.search; }
+
+    public void focusSearchIfWanted() {
+        if (UniTermConfig.flag("mini.focus_search")) this.focusSearch();
+    }
+
+    public boolean isInsideOverlay(double mx, double my) {
+        return (mx >= this.panelX && mx < this.panelX + this.panelW && my >= this.panelY && my < this.panelY + this.panelH)
+                || (filterOpen && filterRect().hit(mx, my))
+                || (filterDropRect != null && filterDropRect.hit(mx, my));
+    }
+
+    public boolean handleOverlayMouseDown(double mx, double my, int button) {
+        return this.handleMouseDown(mx, my, button);
+    }
+
+    public void handleOverlayMouseDragged(double mx, double my, int button) {
+        this.handleDragged(mx, my, button);
+    }
+
+    public void handleOverlayMouseUp(double mx, double my, int button) {
+        this.handleMouseUp(mx, my, button);
+    }
+
+    public boolean handleOverlayScroll(double mx, double my, double delta) {
+        return this.handleScroll(mx, my, delta);
+    }
+
+    /** 返回值：0=交还宿主；1=已处理；2=应交给搜索框。 */
+    private int overlayKeyAction(int keyCode, int modifiers) {
+        if (keyCode == InputConstants.KEY_ESCAPE) {
+            if (filterOpen) {
+                filterOpen = false;
+                filterDropId = null;
+                return 1;
+            }
+            if (search != null && search.isFocused()) {
+                blurSearch();
+                return 1;
+            }
+            return 0;
+        }
+        if (handleKey(keyCode, modifiers)) return 1;
+        if (search != null && search.isFocused()) {
+            if (keyCode == 257 || keyCode == 335) {
+                blurSearch();
+                return 1;
+            }
+            return 2;
+        }
+        return 0;
+    }
+
+    @Override
+    protected void init() {
+        super.init();
+        if (mini) {
+            MiniLayoutStore.load();
+            cols = clamp(UniTermConfig.intVal("mini.cols"), 9, 20);
+            rows = clamp(UniTermConfig.intVal("mini.rows"), 3, 24);
+            cell = CELL;
+            railW = 0;
+            visibleRows = rows;
+            panelX = MiniLayoutStore.x;
+            panelY = MiniLayoutStore.y;
+            if (panelX < 0) panelX = Math.max(2, this.width - (8 + cols * cell) - 8);
+            if (panelY < 0) panelY = 8;
+            layout();
+        } else {
+            cell = CELL;
+            railW = 32;
+            cols = clamp(UniTermConfig.intVal("terminal.grid_cols"), 9, 20);
+            rows = clamp(UniTermConfig.intVal("terminal.grid_rows"), 4, 24);
+            layout();
+        }
+
+        search = new EditBox(this.font, rectSearch.x(), rectSearch.y(), Math.max(40, rectSearch.w()), 18,
+                Component.translatable("xuniterm.ui.search_hint"));
+        search.setMaxLength(160);
+        search.setBordered(false);
+        search.setTextColor(0xFFD9E6EE);
+        final boolean keep = mini ? UniTermConfig.flag("mini.keep_query") : UniTermConfig.flag("search.keep_query");
+        final String restored = mini ? lastMiniQuery : lastQuery;
+        if (keep && restored != null && !restored.isEmpty()) search.setValue(restored);
+        search.setResponder(this::onQueryChanged);
+        addRenderableWidget(search);
+        layout();
+        pendingSearchFocus = mini ? UniTermConfig.flag("mini.focus_search") : UniTermConfig.flag("search.focus_on_open");
+        refresh();
+        if (!mini) {
+            applyPendingCraftRecipe();
+            refreshCraftData();
+        }
+        if (!rescanRequested) {
+            rescanRequested = true;
+            ContainerRescanService.onTerminalOpened(this.minecraft);
+        }
+    }
+
+    private static void clearGhost() {
+        ghostCursor = ItemStack.EMPTY;
+        ghostIdentity = "";
+        ghostSubtract = 0;
+        ghostSince = 0L;
+    }
+
+    private void setGhost(ItemStack icon, String identity, int count) {
+        if (icon == null || icon.isEmpty() || identity == null || identity.isEmpty() || count <= 0) return;
+        ghostCursor = icon.copy();
+        ghostCursor.setCount(Math.min(count, Math.max(1, icon.getMaxStackSize())));
+        ghostIdentity = identity;
+        ghostSubtract = ghostCursor.getCount();
+        ghostSince = System.currentTimeMillis();
+    }
+
+    /** 真实指针已拿到同类物品时撤掉幽灵，交给原版指针渲染。 */
+    private void syncGhost() {
+        if (ghostCursor.isEmpty()) return;
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) { clearGhost(); return; }
+        final ItemStack carried = MenuSlots.carried(mc);
+        if (!carried.isEmpty() && ghostIdentity.equals(StackIds.identityKey(carried))
+                && carried.getCount() >= ghostCursor.getCount()) {
+            clearGhost();
+        } else if (System.currentTimeMillis() - ghostSince > 4000L && !InteractionEngine.isBusy()) {
+            clearGhost();
+        }
+    }
+
+    /** EMI/JEI 配方粘贴：把材料真实存进工作台格绑定的容器空槽。 */
+    private void applyPendingCraftRecipe() {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || pendingCraftRecipe == null) return;
+        pasteRecipe(pendingCraftRecipe);
+        pendingCraftRecipe = null;
+    }
+
+    private void pasteRecipe(CraftRecipe recipe) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null || recipe == null) return;
+        final int size = craftSize;
+        if (recipe.gridWidth() > size || recipe.gridHeight() > size) {
+            craftStatus = tr("xuniterm.ui.craft.needs_table");
+            return;
+        }
+        final CraftPlan plan = CraftingService.plan(mc, recipe);
+        if (plan == null) return;
+        final List<CraftInput> inputs = plan.inputs();
+        final int[] index = { 0 };
+        final Runnable[] step = new Runnable[1];
+        step[0] = () -> {
+            while (index[0] < inputs.size()) {
+                final CraftInput input = inputs.get(index[0]++);
+                final int row = input.gridIndex() / recipe.gridWidth();
+                final int col = input.gridIndex() % recipe.gridWidth();
+                if (row < 0 || row >= size || col < 0 || col >= size) continue;
+                final int need = (int) Math.min(64, input.count());
+                int srcInv = -1;
+                for (int inv = 0; inv < 36; inv++) {
+                    final ItemStack st = mc.player.getInventory().getItem(inv);
+                    if (!st.isEmpty() && input.identityKey().equals(StackIds.identityKey(st))) {
+                        srcInv = inv;
+                        break;
+                    }
+                }
+                if (srcInv < 0) {
+                    // 背包没有该材料：不算错，等待玩家手动放料
+                    continue;
+                }
+                final int amount = Math.min(need, mc.player.getInventory().getItem(srcInv).getCount());
+                final boolean started = CraftGridActions.placeFromInventory(mc, row, col, srcInv, amount, (ok, reason, moved) -> {
+                    if (!ok) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+                    step[0].run();
+                });
+                if (started) return;
+                craftStatus = tr("xuniterm.ui.craft.fail") + ": busy";
+                return;
+            }
+            craftStatus = "";
+            refresh();
+        };
+        step[0].run();
+    }
+
+    private static int clamp(int value, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, value));
+    }
+
+    private void clampPanel() {
+        if (panelW > this.width - 4) panelW = Math.max(200, this.width - 4);
+        if (panelH > this.height - 4) panelH = Math.max(110, this.height - 4);
+        if (panelX < 2) panelX = 2;
+        if (panelY < 2) panelY = 2;
+        if (panelX + panelW > this.width - 2) panelX = Math.max(2, this.width - panelW - 2);
+        if (panelY + panelH > this.height - 2) panelY = Math.max(2, this.height - panelH - 2);
+    }
+
+    private void layout() {
+        if (mini) {
+            cell = CELL;
+            railW = 0;
+            cols = clamp(cols, 9, 20);
+            rows = clamp(rows, 3, 24);
+            visibleRows = rows;
+            panelW = 8 + cols * cell;
+            panelH = 58 + rows * cell;
+            clampPanel();
+            gridX = panelX + 4;
+            gridY = panelY + 34;
+            gridW = cols * cell;
+            contentW = gridW;
+            rectCollapse = new Rect(panelX + 3, panelY + 1, 13, 14);
+            rectClose = new Rect(panelX + panelW - 14, panelY + 1, 13, 14);
+            rectTitle = new Rect(panelX + 18, panelY + 1, Math.max(0, panelW - 34), 16);
+            rectResize = new Rect(panelX + panelW - 14, panelY + panelH - 14, 14, 14);
+        } else {
+            // AE 式三段布局：终端区居中；中下段(人物/合成在上、背包在下)整体居中且不随终端横向宽度漂移。
+            // 合成格在物品栏上方、护甲与副手右侧：附近无工作台 2×2、有工作台 3×3。
+            cell = CELL;
+            railW = 0;
+            cols = clamp(cols, 9, 20);
+            rows = clamp(rows, 4, 24);
+            craftSize = craftTableAvailable ? 3 : 2;
+            CraftGridModel.setSize(craftSize);
+            contentW = cols * cell;
+            // 左右留白对称（终端网格 + 2px 间隔 + 滚动条）；面板宽度至少容纳完整中下段
+            final int gridBlockW = contentW + 2 + SCROLL_W;
+            final int dollCraftW = CELL + ARMOR_GAP + AVATAR_COLS * CELL + SIDE_GAP + CELL
+                    + SIDE_CRAFT_GAP + craftSize * CELL + ARROW_W + 4 + CRAFT_OUTPUT;
+            final int lowerBlockW = Math.max(9 * CELL, dollCraftW);
+            final int panelInnerW = Math.max(gridBlockW, lowerBlockW);
+            panelW = PAD * 2 + panelInnerW;
+            // 标题行 26 + 段间距 12 + 中间行 72 + 段间距 12 + 物品栏 74 + 底栏 12
+            final int chromeH = 26 + 12 + 4 * CELL + 12 + (4 * CELL + 2) + 12;
+            final int maxH = Math.max(120, this.height - 8);
+            final int fitRows = Math.max(1, (maxH - chromeH) / cell);
+            // rows 保持配置原值（不被屏幕高度截断），只按屏幕高度限制可见行数，避免拖拽时来回弹跳
+            visibleRows = Math.min(rows, fitRows);
+            panelH = chromeH + visibleRows * cell;
+            // 面板每帧严格按当前尺寸居中，不累积拖拽偏移：拖大拖小时位置实时更新，松手零跳变
+            panelX = (this.width - panelW) / 2;
+            panelY = (this.height - panelH) / 2;
+            clampPanel();
+            railX = Math.max(2, panelX - RAIL_GAP - RAIL_BTN);
+            gridX = panelX + PAD + (panelInnerW - gridBlockW) / 2;
+            gridY = panelY + 26;
+            gridW = contentW;
+            scrollX = gridX + contentW + 2;
+            rectScroll = new Rect(scrollX, gridY, SCROLL_W, visibleRows * cell);
+            // 中下段整体永远在面板内居中，护甲左边缘与背包最左槽位严格对齐
+            lowerX = panelX + PAD + (panelInnerW - lowerBlockW) / 2;
+            dollY = gridY + visibleRows * cell + 12;
+            invX = lowerX;
+            invY = dollY + 4 * CELL + 12;
+            avatarX = invX + CELL + ARMOR_GAP;
+            avatarY = dollY;
+            sideColX = avatarX + AVATAR_COLS * CELL + SIDE_GAP;
+            // 合成格在护甲/副手右侧、物品栏上方，产物槽在合成格右侧
+            craftGridX = sideColX + CELL + SIDE_CRAFT_GAP;
+            craftGridY = dollY + (4 * CELL - craftSize * CELL) / 2;
+            craftOutputX = craftGridX + craftSize * CELL + ARROW_W + 4;
+            craftOutputY = dollY + (4 * CELL - CRAFT_OUTPUT) / 2;
+            rectCollapse = null;
+            rectClose = null;
+            rectResize = new Rect(panelX + panelW - 14, panelY + panelH - 14, 14, 14);
+        }
+        final int searchW = mini ? Math.max(40, panelW - 8) : Math.max(40, gridW - 56);
+        final int searchY = panelY + (mini ? 16 : 4);
+        final int searchX = mini ? gridX : gridX + 30;
+        if (search != null) {
+            search.setX(searchX);
+            search.setY(searchY);
+            search.setWidth(searchW);
+            search.setHeight(18);
+        }
+        rectSearch = new Rect(searchX, searchY, searchW, 18);
+    }
+
+    public void refresh() {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) {
+            entries = List.of();
+            containers = List.of();
+            return;
+        }
+        CraftGridModel.refresh(mc);
+        final String query = search == null ? "" : search.getValue();
+        if (mini) lastMiniQuery = query; else lastQuery = query;
+        entries = TerminalIndex.build(mc, query);
+        final int maxRow = maxRow();
+        if (scrollRow > maxRow) scrollRow = maxRow;
+        if (scrollRow < 0) scrollRow = 0;
+        if (hovered >= entries.size()) hovered = -1;
+        refreshContainers(mc);
+        if (!mini) craftMatch = CraftGridModel.match(mc);
+    }
+
+    private void refreshContainers(Minecraft mc) {
+        final List<ContainerRecord> all = new ArrayList<>();
+        final String dim = mc.level == null ? "" : mc.level.dimension().identifier().toString();
+        for (ContainerRecord rec : ContainerDatabase.all()) {
+            if (!rec.dimension.isEmpty() && !rec.dimension.equals(dim)) continue;
+            if (!mc.level.isLoaded(new BlockPos(rec.x, rec.y, rec.z))) continue;
+            all.add(rec);
+        }
+        all.sort((a, b) -> Double.compare(ContainerTargets.distance(mc, a), ContainerTargets.distance(mc, b)));
+        containers = List.copyOf(all);
+        ContainerRecord match = null;
+        if (selected != null) {
+            for (ContainerRecord rec : containers) {
+                if (rec.key().equals(selected.key())) { match = rec; break; }
+            }
+        }
+        selected = match != null ? match : ContainerTargets.defaultTarget(mc);
+    }
+
+    private int maxRow() {
+        return Math.max(0, (entries.size() + cols - 1) / cols - visibleRows);
+    }
+
+    private void onQueryChanged(String value) {
+        if (settingValue) return;
+        completionStatus = "";
+        tabBase = "";
+        tabCandidates = List.of();
+        if (shiftDown()) {
+            queryDirty = true;
+            return;
+        }
+        queryDirty = false;
+        refresh();
+        updateSuggestion(value);
+        if (UniTermConfig.enumIndex("compat.recipe_viewer") != 0) {
+            ClientHooks.get().syncRecipeViewerSearch(value);
+        }
+    }
+
+    private void updateSuggestion(String value) {
+        if (search == null) return;
+        if (UniTermConfig.flag("search.complete") && value != null && !value.isEmpty()) {
+            final List<String> cands = TerminalIndex.complete(value, this.minecraft);
+            if (!cands.isEmpty() && cands.get(0).toLowerCase(Locale.ROOT).startsWith(value.toLowerCase(Locale.ROOT))
+                    && cands.get(0).length() > value.length()) {
+                search.setSuggestion(cands.get(0).substring(value.length()));
+            } else {
+                search.setSuggestion("");
+            }
+        } else {
+            search.setSuggestion("");
+        }
+    }
+
+    private void cycleCompletion() {
+        final String value = search.getValue();
+        if (tabCandidates.isEmpty() || !value.startsWith(tabBase)) {
+            tabBase = value;
+            tabCandidates = TerminalIndex.complete(value, this.minecraft);
+            tabIndex = 0;
+        }
+        if (tabCandidates.isEmpty()) return;
+        final String pick = tabCandidates.get(tabIndex % tabCandidates.size());
+        tabIndex++;
+        settingValue = true;
+        search.setValue(pick);
+        settingValue = false;
+        search.setSuggestion("");
+        refresh();
+        completionStatus = "[" + (((tabIndex - 1) % tabCandidates.size()) + 1) + "/" + tabCandidates.size() + "]";
+    }
+
+    public void blurSearch() {
+        if (search != null) search.setFocused(false);
+        this.setFocused((net.minecraft.client.gui.components.events.GuiEventListener) null);
+        MiniTerminalOverlay.syncSearchFocus(this);
+    }
+
+    public void focusSearch() {
+        if (search != null) {
+            this.setFocused(search);
+            search.setFocused(true);
+        }
+        MiniTerminalOverlay.syncSearchFocus(this);
+    }
+
+    public void ensureSearchCapture() {
+        final boolean focused = search != null && search.isFocused();
+        if (focused && !searchCapture) {
+            searchCapture = true;
+            KeyBinds.captureBegin();
+        } else if (!focused && searchCapture) {
+            searchCapture = false;
+            KeyBinds.captureEnd();
+        }
+    }
+
+    private boolean handleKey(int keyCode, int modifiers) {
+        if (keyCode == InputConstants.KEY_ESCAPE) {
+            if (filterOpen) {
+                filterOpen = false;
+                filterDropId = null;
+                return true;
+            }
+            if (overlayAttached) {
+                if (search != null && search.isFocused()) blurSearch();
+                return true;
+            }
+            onClose();
+            return true;
+        }
+        if (search != null && search.isFocused() && keyCode == InputConstants.KEY_TAB && UniTermConfig.flag("search.complete")) {
+            cycleCompletion();
+            return true;
+        }
+        if (keyCode == InputConstants.KEY_PAGEDOWN) {
+            scrollRow = Math.min(maxRow(), scrollRow + visibleRows);
+            return true;
+        }
+        if (keyCode == InputConstants.KEY_PAGEUP) {
+            scrollRow = Math.max(0, scrollRow - visibleRows);
+            return true;
+        }
+        if (search != null && !search.isFocused()) {
+            if (keyCode == InputConstants.KEY_R) { refresh(); return true; }
+            // 原版真实槽位动作：数字键换快捷栏、F 与副手交换、Q 丢弃（Ctrl 整组）
+            final AbstractContainerMenu hoverMenu = this.minecraft == null || this.minecraft.player == null
+                    ? null : this.minecraft.player.containerMenu;
+            final int hoverSlot = hoveredMenuSlot(hoverMenu);
+            final boolean hoverItem = hoverMenu != null && hoverSlot >= 0 && hoverSlot < hoverMenu.slots.size()
+                    && !hoverMenu.slots.get(hoverSlot).getItem().isEmpty();
+            if (keyCode == InputConstants.KEY_F) {
+                if (hoverItem && !shiftDown()) {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, hoverMenu, hoverSlot, 40, ClickType.SWAP);
+                    sound();
+                } else {
+                    toggleFavoriteHovered();
+                }
+                return true;
+            }
+            if (hoverItem) {
+                if (keyCode >= InputConstants.KEY_1 && keyCode <= InputConstants.KEY_9) {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, hoverMenu, hoverSlot,
+                            keyCode - InputConstants.KEY_1, ClickType.SWAP);
+                    sound();
+                    return true;
+                }
+                if (keyCode == InputConstants.KEY_Q) {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, hoverMenu, hoverSlot,
+                            controlDown() ? 1 : 0, ClickType.THROW);
+                    sound();
+                    return true;
+                }
+            }
+            if (keyCode == InputConstants.KEY_U) { openRecipeViewer(false); return true; }
+            if (keyCode == InputConstants.KEY_I) { openRecipeViewer(true); return true; }
+        }
+        return false;
+    }
+
+    /** 鼠标当前悬停的真实菜单槽位（背包 / 盔甲 / 副手）；工作台格是绑定容器槽的虚拟格，不在此列。 */
+    private int hoveredMenuSlot(AbstractContainerMenu menu) {
+        if (mini || menu == null || lastMouseX < 0) return -1;
+        int slot = invSlotAt(lastMouseX, lastMouseY);
+        if (slot >= 0) return slot;
+        slot = armorSlotAt(lastMouseX, lastMouseY);
+        if (slot >= 0) return slot;
+        return offhandSlotAt(lastMouseX, lastMouseY);
+    }
+
+    private int gridCellIndexAt(double mx, double my) {
+        if (mx < gridX || my < gridY) return -1;
+        final int c = (int) ((mx - gridX) / cell);
+        final int r = (int) ((my - gridY) / cell);
+        if (c < 0 || c >= cols || r < 0 || r >= visibleRows) return -1;
+        return (scrollRow + r) * cols + c;
+    }
+
+    private int entryAt(double mx, double my) {
+        final int index = gridCellIndexAt(mx, my);
+        return index >= 0 && index < entries.size() ? index : -1;
+    }
+
+    /** 鼠标悬停的真实菜单槽位（背包 / 盔甲 / 副手），供指针拖动均分使用。 */
+    private int menuSlotAt(double mx, double my) {
+        int slot = invSlotAt(mx, my);
+        if (slot >= 0) return slot;
+        slot = armorSlotAt(mx, my);
+        if (slot >= 0) return slot;
+        return offhandSlotAt(mx, my);
+    }
+
+    /** 大终端背包区直接映射真实菜单槽位（AE2 式坐标重映射）。 */
+    private int invSlotAt(double mx, double my) {
+        if (mini || this.minecraft == null || this.minecraft.player == null) return -1;
+        final int c = (int) ((mx - invX) / CELL);
+        if (c < 0 || c > 8) return -1;
+        final int r = (int) ((my - invY) / CELL);
+        final int inv;
+        if (r >= 0 && r <= 2) inv = 9 + r * 9 + c;
+        else if (r == 3) inv = c;
+        else return -1;
+        return MenuSlots.menuSlotForInv(this.minecraft.player.containerMenu, inv);
+    }
+
+    /** 工作台格（绑定容器真实槽位）0..size*size-1；-1 表示不在合成区。 */
+    private int craftGridCellAt(double mx, double my) {
+        if (mini || mx < craftGridX || my < craftGridY) return -1;
+        final int c = (int) ((mx - craftGridX) / CELL);
+        final int r = (int) ((my - craftGridY) / CELL);
+        if (c < 0 || c >= craftSize || r < 0 || r >= craftSize) return -1;
+        return r * craftSize + c;
+    }
+
+    private int armorSlotAt(double mx, double my) {
+        if (mini) return -1;
+        final int c = (int) ((mx - invX) / CELL);
+        final int r = (int) ((my - dollY) / CELL);
+        if (c != 0 || r < 0 || r > 3) return -1;
+        final List<Integer> armor = armorMenuSlots();
+        return r < armor.size() ? armor.get(r) : -1; // 上到下：头盔(39)→胸甲(38)→护腿(37)→靴子(36)
+    }
+
+    private int offhandSlotAt(double mx, double my) {
+        if (mini) return -1;
+        final int sideY2 = dollY + 2 * CELL + 2 * SIDE_GAP;
+        if (mx < sideColX || mx >= sideColX + CELL || my < sideY2 || my >= sideY2 + CELL) return -1;
+        return offhandMenuSlot();
+    }
+
+    private List<Integer> armorMenuSlots() {
+        final List<Integer> out = new ArrayList<>();
+        final AbstractContainerMenu menu = this.minecraft == null || this.minecraft.player == null
+                ? null : this.minecraft.player.containerMenu;
+        if (menu == null) return out;
+        for (int i = 0; i < menu.slots.size(); i++) {
+            final Slot s = menu.slots.get(i);
+            if (s.container == this.minecraft.player.getInventory()
+                    && s.getContainerSlot() >= 36 && s.getContainerSlot() <= 39) out.add(i);
+        }
+        return out;
+    }
+
+    private int offhandMenuSlot() {
+        final AbstractContainerMenu menu = this.minecraft == null || this.minecraft.player == null
+                ? null : this.minecraft.player.containerMenu;
+        if (menu == null) return -1;
+        for (int i = 0; i < menu.slots.size(); i++) {
+            final Slot s = menu.slots.get(i);
+            if (s.container == this.minecraft.player.getInventory() && s.getContainerSlot() == 40) return i;
+        }
+        return -1;
+    }
+
+    private boolean handleMouseDown(double mx, double my, int button) {
+        XutLog.debug("terminal mouse down " + mx + "," + my + " button=" + button + " screen=" + width + "x" + height);
+        if (filterOpen && handleFilterMouseDown(mx, my, button)) return true;
+        if (mini) {
+            if (rectCollapse != null && rectCollapse.hit(mx, my)) {
+                if (overlayAttached) MiniTerminalOverlay.collapseOverlay();
+                else onClose();
+                return true;
+            }
+            if (rectClose != null && rectClose.hit(mx, my)) { closeFromUser(); return true; }
+            if (button == 0 && rectResize != null && rectResize.hit(mx, my)) { beginResize(mx, my); return true; }
+            if (button == 0 && rectTitle != null && rectTitle.hit(mx, my)) {
+                draggingPanel = true; dragDx = (int) mx - panelX; dragDy = (int) my - panelY;
+                return true;
+            }
+        } else if (button == 0 && rectResize != null && rectResize.hit(mx, my)) {
+            beginResize(mx, my);
+            return true;
+        }
+        if (!mini && button == 0 && rectScroll != null && rectScroll.hit(mx, my)) {
+            scrolling = true;
+            updateScrollFromMouse(my);
+            return true;
+        }
+        if (rectSearch != null && rectSearch.hit(mx, my)) {
+            focusSearch();
+            return true;
+        }
+        if (!mini && this.minecraft != null && this.minecraft.player != null) {
+            final AbstractContainerMenu menu = this.minecraft.player.containerMenu;
+            if (rectCraftProduct != null && rectCraftProduct.hit(mx, my)) {
+                takeCraftProduct();
+                sound();
+                return true;
+            }
+            final int craftCell = craftGridCellAt(mx, my);
+            if (craftCell >= 0) {
+                final CraftGridModel.Cell cell = CraftGridModel.resolve(this.minecraft,
+                        craftCell / craftSize, craftCell % craftSize);
+                beginInvPress(mx, my, cell == null ? ItemStack.EMPTY
+                        : CraftGridModel.iconForIdentity(this.minecraft, cell.identityKey()), null, -1, button, shiftDown());
+                invPressCraftCell = craftCell;
+                return true;
+            }
+            if (!PointerModel.active()) {
+                final int armorSlot = armorSlotAt(mx, my);
+                if (armorSlot >= 0) {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, menu, armorSlot, button, ClickType.PICKUP);
+                    sound();
+                    return true;
+                }
+                final int offhandSlot = offhandSlotAt(mx, my);
+                if (offhandSlot >= 0) {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, menu, offhandSlot, button, ClickType.PICKUP);
+                    sound();
+                    return true;
+                }
+            }
+        }
+        final String action = buttonAt(mx, my);
+        if (action != null) {
+            perform(action);
+            sound();
+            return true;
+        }
+        final int inv = invSlotAt(mx, my);
+        final int index = inv < 0 ? entryAt(mx, my) : -1;
+        if (!mini && this.minecraft != null && this.minecraft.player != null) {
+            final AbstractContainerMenu menu = this.minecraft.player.containerMenu;
+            // 指针已有物品：按住拖动按原版语义均分/每格 1 个；单击终端库存区（含空槽）存入最近容器
+            if ((button == 0 || button == 1) && !shiftDown() && PointerModel.active()) {
+                final int menuSlot = menuSlotAt(mx, my);
+                final int gridIndex = menuSlot < 0 ? gridCellIndexAt(mx, my) : -1;
+                if (menuSlot >= 0 || gridIndex >= 0) {
+                    pointerDrag = true;
+                    pointerDragButton = button;
+                    pointerDragMoved = false;
+                    pointerDownGridIndex = gridIndex;
+                    pointerDragMenuSlots.clear();
+                    pointerDragEntries.clear();
+                    if (menuSlot >= 0) pointerDragMenuSlots.add(menuSlot);
+                    else if (gridIndex >= 0 && gridIndex < entries.size()) pointerDragEntries.add(gridIndex);
+                    return true;
+                }
+            }
+            // Shift+左键背包：单击整堆存入终端库存，按住滑动则把划过的每一格批量存入；绝不走原版 QUICK_MOVE
+            if (inv >= 0 && shiftDown() && button == 0 && menu.getCarried().isEmpty()) {
+                final ItemStack src = menu.slots.get(inv).getItem();
+                final int invIndex = MenuSlots.invIndexForMenuSlot(menu, inv);
+                if (!src.isEmpty() && invIndex >= 0) {
+                    shiftDrag = true;
+                    shiftSlots.clear();
+                    shiftSlots.add(invIndex);
+                    return true;
+                }
+            }
+            // 背包内按住物品：松手判断是单击、拖入合成格，还是拖拽拆分/平分（玩家背包为真实槽位）
+            if (inv >= 0 && (button == 0 || button == 1) && !shiftDown() && menu.getCarried().isEmpty()) {
+                final ItemStack src = menu.slots.get(inv).getItem();
+                if (!src.isEmpty()) {
+                    beginInvPress(mx, my, src, null, inv, button, false);
+                    return true;
+                }
+            }
+        }
+        if (inv >= 0) {
+            if (this.minecraft != null && this.minecraft.player != null) {
+                final AbstractContainerMenu menu = this.minecraft.player.containerMenu;
+                final long now = System.currentTimeMillis();
+                final boolean dbl = button == 0 && inv == lastInvClickSlot && now - lastInvClickMs < 300L;
+                lastInvClickSlot = inv;
+                lastInvClickMs = now;
+                if (dbl && !menu.getCarried().isEmpty()) {
+                    // 原版双击收集同类：PICKUP_ALL 把背包内同身份物品收集到指针
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, menu, inv, 0, ClickType.PICKUP_ALL);
+                } else {
+                    MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, menu, inv, button, ClickType.PICKUP);
+                }
+                sound();
+            }
+            return true;
+        }
+        if (index >= 0 && index < entries.size()) {
+            blurSearch();
+            beginInvPress(mx, my, entries.get(index).icon, entries.get(index), -1, button, shiftDown());
+            return true;
+        }
+        if (mx >= panelX && mx < panelX + panelW && my >= panelY && my < panelY + panelH) {
+            // 指针有物时点终端面板空白处：什么也不做
+            blurSearch();
+            return true;
+        }
+        // 指针有物时点终端外：直接丢到世界/地面（原版槽位 -999 的 PICKUP 语义）
+        if (!mini && this.minecraft != null && this.minecraft.player != null) {
+            final AbstractContainerMenu menu = this.minecraft.player.containerMenu;
+            if (!menu.getCarried().isEmpty()) {
+                dropCarriedToWorld(menu, button);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 原版“点击界面外”语义：槽位 -999 的 PICKUP，左键丢整组、右键丢 1 个。 */
+    private void dropCarriedToWorld(AbstractContainerMenu menu, int button) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null || mc.gameMode == null || menu == null) return;
+        try {
+            mc.gameMode.handleInventoryMouseClick(menu.containerId, -999, button == 1 ? 1 : 0, ClickType.PICKUP, mc.player);
+        } catch (Throwable t) {
+            XutLog.warn("drop carried failed: " + t);
+        }
+    }
+
+    private void updateScrollFromMouse(double my) {
+        if (rectScroll == null) return;
+        final int totalRows = Math.max(visibleRows, (entries.size() + cols - 1) / cols);
+        if (totalRows <= visibleRows) return;
+        final int track = rectScroll.h();
+        final int thumbH = Math.max(10, track * visibleRows / totalRows);
+        final double ratio = (my - rectScroll.y() - thumbH / 2.0) / Math.max(1, track - thumbH);
+        scrollRow = clamp((int) Math.round(ratio * (totalRows - visibleRows)), 0, totalRows - visibleRows);
+    }
+
+    private void beginResize(double mx, double my) {
+        resizingPanel = true;
+        resizeStartCols = cols;
+        resizeStartRows = rows;
+        resizeStartX = (int) mx;
+        resizeStartY = (int) my;
+    }
+
+    private void closeFromUser() { onClose(); }
+
+    private boolean handleMouseUp(double mx, double my, int button) {
+        if (pointerDrag) {
+            pointerDrag = false;
+            final int dragButton = pointerDragButton;
+            final boolean moved = pointerDragMoved;
+            final int downGrid = pointerDownGridIndex;
+            final List<Integer> slots = new ArrayList<>(pointerDragMenuSlots);
+            final List<Integer> hitEntries = new ArrayList<>(pointerDragEntries);
+            pointerDragMenuSlots.clear();
+            pointerDragEntries.clear();
+            pointerDownGridIndex = -1;
+            final Minecraft mc = this.minecraft;
+            final AbstractContainerMenu menu = mc == null || mc.player == null ? null : mc.player.containerMenu;
+            if (moved && slots.size() >= 2) {
+                distributeCarriedToMenuSlots(menu, slots, dragButton);
+            } else if (moved && hitEntries.size() >= 2) {
+                distributeCarriedToEntries(hitEntries, dragButton);
+            } else if (downGrid >= 0) {
+                final boolean one = dragButton == 1;
+                if (downGrid < entries.size()) {
+                    TerminalActions.storePointerMerged(entries.get(downGrid), one, (ok, reason, movedCount) -> {
+                        if (ok) message("xuniterm.ui.store.ok", Component.literal(String.valueOf(movedCount)), Component.literal(""));
+                        refresh();
+                    });
+                } else {
+                    TerminalActions.storePointerToNearby(one, (ok, reason, movedCount) -> {
+                        if (ok) message("xuniterm.ui.store.ok", Component.literal(String.valueOf(movedCount)), Component.literal(""));
+                        refresh();
+                    });
+                }
+            } else if (slots.size() == 1 && menu != null) {
+                MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, slots.get(0), dragButton, ClickType.PICKUP);
+            }
+            sound();
+            return true;
+        }
+        if (shiftDrag) {
+            shiftDrag = false;
+            final List<Integer> invs = new ArrayList<>(shiftSlots);
+            shiftSlots.clear();
+            if (this.minecraft != null && this.minecraft.player != null && !invs.isEmpty()) {
+                if (invs.size() == 1) {
+                    // 单击 Shift+左键：整堆存入终端库存（最近可达容器）；放不下时静默不操作
+                    final int inv = invs.get(0);
+                    if (TerminalActions.canStoreInventoryStack(inv)) {
+                        TerminalActions.storeInventoryStack(inv, (success, reason, moved) -> {
+                            if (success) message("xuniterm.ui.store.ok", Component.literal(String.valueOf(moved)), Component.literal(""));
+                            refresh();
+                        });
+                    }
+                } else {
+                    // 按住 Shift+左键滑过多个背包格：批量存入附近容器（全部放不下时静默不操作）
+                    TerminalActions.storeInventoryIndices(invs, (success, reason, moved) -> {
+                        if (success && moved > 0) message("xuniterm.ui.store.ok", Component.literal(String.valueOf(moved)), Component.literal(""));
+                        refresh();
+                    });
+                }
+            }
+            return true;
+        }
+        if (invPress) {
+            final boolean dragged = invDrag;
+            final int craftCell = craftGridCellAt(mx, my);
+            final int invSlot = invSlotAt(mx, my);
+            final AbstractContainerMenu menu = this.minecraft == null || this.minecraft.player == null
+                    ? null : this.minecraft.player.containerMenu;
+            XutLog.debug("inv mouse up " + mx + "," + my + " drag=" + dragged + " craft=" + craftCell
+                    + " inv=" + invSlot + " entry=" + (invPressEntry != null) + " src=" + invPressMenuSlot
+                    + " craftSrc=" + invPressCraftCell);
+            if (invPressCraftCell >= 0) {
+                if (dragged) {
+                    final int srcCell = invPressCraftCell;
+                    if (craftCell >= 0 && craftCell != srcCell) {
+                        moveCraftCellToCell(srcCell, craftCell);
+                    } else if (invSlot >= 0) {
+                        // 工作台格拖回背包：从绑定容器真实槽位取出到背包
+                        CraftGridActions.takeFromCell(this.minecraft, srcCell / craftSize, srcCell % craftSize,
+                                1, true, (ok, reason, moved) -> refresh());
+                        sound();
+                    }
+                } else if (PointerModel.active()) {
+                    CraftGridActions.placeFromCursor(this.minecraft, invPressCraftCell / craftSize,
+                            invPressCraftCell % craftSize, invPressButton == 1, (ok, reason, moved) -> {
+                                if (!ok) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+                                refresh();
+                            });
+                    sound();
+                } else {
+                    CraftGridActions.takeFromCell(this.minecraft, invPressCraftCell / craftSize,
+                            invPressCraftCell % craftSize, invPressButton, invPressShift, (ok, reason, moved) -> {
+                                if (!ok && !"empty".equals(reason)) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+                                refresh();
+                            });
+                    sound();
+                }
+                resetInvPress();
+                return true;
+            }
+            if (dragged && menu != null) {
+                if (craftCell >= 0) {
+                    if (invPressMenuSlot >= 0) {
+                        final ItemStack src = menu.slots.get(invPressMenuSlot).getItem();
+                        if (!src.isEmpty()) {
+                            final int amount = invPressButton == 1 ? 1 : src.getCount();
+                            CraftGridActions.placeFromInventory(this.minecraft, craftCell / craftSize,
+                                    craftCell % craftSize, MenuSlots.invIndexForMenuSlot(menu, invPressMenuSlot),
+                                    amount, (ok, reason, moved) -> {
+                                        if (!ok) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+                                        refresh();
+                                    });
+                            sound();
+                        }
+                    } else if (invPressEntry != null) {
+                        takeEntryThenPlaceToCell(invPressEntry, craftCell);
+                        sound();
+                    }
+                } else if (invPressEntry == null && invPressMenuSlot >= 0 && !backpackDragSlots.isEmpty()) {
+                    // 背包内按住拖动：左键均分 / 右键每格 1 个（真实槽位标准 PICKUP）
+                    splitDragAcrossBackpack(menu, invPressButton);
+                    sound();
+                }
+                resetInvPress();
+                return true;
+            }
+            if (invPressEntry != null) {
+                blurSearch();
+                onEntryClick(invPressEntry, invPressButton, invPressShift);
+            } else if (invPressMenuSlot >= 0 && menu != null) {
+                lastInvClickSlot = invPressMenuSlot;
+                lastInvClickMs = System.currentTimeMillis();
+                MenuSlots.clickScreenSlot(this.minecraft, this.overlayHost, menu, invPressMenuSlot,
+                        invPressButton == 1 ? 1 : 0, ClickType.PICKUP);
+                sound();
+            }
+            resetInvPress();
+            return true;
+        }
+        if (filterDragging) {
+            filterDragging = false;
+            MiniLayoutStore.save();
+            return false;
+        }
+        if (scrolling) {
+            scrolling = false;
+            return false;
+        }
+        boolean savePosition = false;
+        if (draggingPanel) {
+            draggingPanel = false;
+            savePosition = mini;
+        }
+        if (resizingPanel) {
+            resizingPanel = false;
+            if (mini) {
+                UniTermConfig.setInt("mini.cols", cols);
+                UniTermConfig.setInt("mini.rows", rows);
+            } else {
+                UniTermConfig.setInt("terminal.grid_cols", cols);
+                UniTermConfig.setInt("terminal.grid_rows", rows);
+            }
+            savePosition = savePosition || mini;
+            layout(); // 缩放结束立即重算整体位置
+        }
+        if (savePosition) {
+            MiniLayoutStore.x = panelX;
+            MiniLayoutStore.y = panelY;
+            MiniLayoutStore.save();
+        }
+        return false;
+    }
+
+    private boolean handleDragged(double mx, double my, int button) {
+        if (scrolling) {
+            updateScrollFromMouse(my);
+            return true;
+        }
+        if (pointerDrag) {
+            pointerDragMoved = true;
+            final int menuSlot = menuSlotAt(mx, my);
+            if (menuSlot >= 0) pointerDragMenuSlots.add(menuSlot);
+            else {
+                final int gridIndex = entryAt(mx, my);
+                if (gridIndex >= 0) pointerDragEntries.add(gridIndex);
+            }
+            return true;
+        }
+        if (shiftDrag && this.minecraft != null && this.minecraft.player != null) {
+            // 按住 Shift 滑过的背包格全部加入批量存入列表（转为 0..35 背包索引）
+            final int inv = invSlotAt(mx, my);
+            final int invIndex = inv < 0 ? -1 : MenuSlots.invIndexForMenuSlot(this.minecraft.player.containerMenu, inv);
+            if (invIndex >= 0) shiftSlots.add(invIndex);
+            return true;
+        }
+        if (invPress) {
+            if (!invDrag) {
+                final double dx = mx - invPressX;
+                final double dy = my - invPressY;
+                if (dx * dx + dy * dy > 9.0D) {
+                    invDrag = true;
+                    blurSearch();
+                }
+            }
+            if (invDrag && invPressEntry == null && invPressMenuSlot >= 0) {
+                final int inv = invSlotAt(mx, my);
+                if (inv >= 0 && inv != invPressMenuSlot) backpackDragSlots.add(inv);
+            }
+            return true;
+        }
+        if (filterDragging) {
+            filterX = clamp((int) mx - filterDragDx, 2, Math.max(2, this.width - FILTER_W - 2));
+            filterY = clamp((int) my - filterDragDy, 2, Math.max(2, this.height - FILTER_H - 2));
+            MiniLayoutStore.filterX = filterX;
+            MiniLayoutStore.filterY = filterY;
+            return true;
+        }
+        if (mini && draggingPanel) {
+            panelX = (int) mx - dragDx;
+            panelY = (int) my - dragDy;
+            clampPanel();
+            layout();
+            return true;
+        }
+        if (resizingPanel) {
+            final int minRows = mini ? 3 : 4;
+            final int maxRows = mini ? 24 : 24;
+            final int nc = clamp(resizeStartCols + (int) Math.round((mx - resizeStartX) / (double) cell), 9, 20);
+            final int nr = clamp(resizeStartRows + (int) Math.round((my - resizeStartY) / (double) cell), minRows, maxRows);
+            if (nc != cols || nr != rows) {
+                cols = nc;
+                rows = nr;
+                layout(); // 拖动中实时更新整体位置
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleScroll(double mx, double my, double delta) {
+        if (mini && (mx < panelX || mx >= panelX + panelW || my < panelY || my >= panelY + panelH)) return false;
+        if (filterOpen && filterRect().hit(mx, my)) return true;
+        scrollRow = Math.max(0, Math.min(maxRow(), scrollRow + (delta > 0 ? -1 : 1)));
+        return true;
+    }
+
+    private void onEntryClick(TerminalEntry entry, int button, boolean shift) {
+        if (entry.firstUsableSource() == null) {
+            final TerminalEntry.Source invSrc = entry.firstInventorySource();
+            if (invSrc != null && QuickShulkerService.isShulkerStack(entry.icon)
+                    && QuickShulkerService.openInventoryIndex(this.minecraft, invSrc.slot)) {
+                sound();
+                return;
+            }
+        }
+        if (!entry.reachable) {
+            // 灰显（不可达）条目不取物，只高亮来源容器
+            highlight(entry);
+            return;
+        }
+        if (button != 0 && button != 1) return;
+        if (PointerModel.active()) {
+            // 指针有物：左键放全部、右键放 1 个；Shift 不改变含义
+            final ItemStack held = PointerModel.stack(this.minecraft);
+            if (held.isEmpty()) { clearGhost(); return; }
+            final boolean one = button == 1;
+            final String heldName = held.getHoverName().getString();
+            final boolean started = TerminalActions.storePointerMerged(entry, one, (success, reason, moved) -> {
+                if (success) message("xuniterm.ui.store.ok", Component.literal(heldName), Component.literal(String.valueOf(moved)));
+                else if (!"no_space".equals(reason)) message("xuniterm.ui.store.fail", Component.literal(heldName), Component.literal(reason));
+                refresh();
+            });
+            if (!started) {
+                // 所有可交互容器都放不下（或引擎忙）：静默不做任何操作、不提示
+                XutLog.debug("store pointer not started (no space or busy)");
+            }
+            return;
+        }
+        // 指针为空：左键整组、右键半组；Shift 时直接进背包（不进指针）
+        final int mode = button == 1 ? TerminalActions.HALF : TerminalActions.WHOLE;
+        TerminalActions.takeMerged(entry, mode, !shift, (success, reason, moved) -> {
+            if (!success) clearGhost();
+            if (success) {
+                message("xuniterm.ui.take.ok", Component.literal(entry.displayName), Component.literal(String.valueOf(moved)));
+            } else if ("item_missing".equals(reason)) {
+                message("xuniterm.ui.take.missing");
+            } else if (!"unreachable".equals(reason) && !"busy".equals(reason)) {
+                message("xuniterm.ui.take.fail", Component.literal(reason));
+            }
+            refresh();
+        });
+    }
+
+    private TerminalEntry.Source findStoreTarget(TerminalEntry entry, String identityKey, int maxStack, int amount) {
+        if (identityKey == null || identityKey.isEmpty()) return null;
+        for (TerminalEntry.Source s : entry.sources) {
+            if (s.record == null || !s.reachable) continue;
+            if (ContainerTargets.capacity(s.record, identityKey, maxStack, true) >= amount) return s;
+        }
+        return null;
+    }
+
+    private void highlight(TerminalEntry entry) {
+        final TerminalEntry.Source src = entry.firstContainerSource();
+        if (src == null || src.record == null) return;
+        XutHighlightBridge.highlightParts(src.record, entry.itemId, entry.displayName + " ×" + entry.totalCount);
+    }
+
+    private void toggleFavoriteHovered() {
+        if (hovered < 0 || hovered >= entries.size()) return;
+        final TerminalEntry entry = entries.get(hovered);
+        final String result = TerminalIndex.toggleFavorite(entry.itemId);
+        message("added".equals(result) ? "xuniterm.ui.favorite.added" : "xuniterm.ui.favorite.removed",
+                Component.literal(entry.displayName));
+        refresh();
+    }
+
+    public void message(String key, Object... args) {
+        final Minecraft mc = this.minecraft;
+        if (mc != null && mc.player != null) {
+            mc.player.displayClientMessage(Component.translatable(key, args), false);
+        }
+    }
+
+    private void sound() {
+        if (!UniTermConfig.flag("ui.sounds")) return;
+        try {
+            final Minecraft mc = this.minecraft;
+            if (mc != null) mc.getSoundManager().play(SimpleSoundInstance.forUI(net.minecraft.sounds.SoundEvents.UI_BUTTON_CLICK, 1.0F));
+        } catch (Throwable ignored) {
+            // 音效失败不影响界面
+        }
+    }
+
+    /** 外观设置（G13）：主题 + 强调色 + 面板不透明度 + 圆角；颜色/透明度/圆角/格子样式均可在配置里调整。 */
+    private GuiTheme theme() {
+        final GuiTheme base = UniTermConfig.enumIndex("ui.theme") == 1 ? GuiTheme.terminalLight() : GuiTheme.terminalDark();
+        final int opacity = clamp(UniTermConfig.intVal("ui.opacity"), 30, 100);
+        final int alpha = Math.round(255.0F * opacity / 100.0F);
+        return GuiTheme.builder()
+                .background(withAlpha(base.background(), alpha))
+                .panel(withAlpha(base.panel(), alpha))
+                .panelAlt(withAlpha(base.panelAlt(), Math.min(255, alpha + 10)))
+                .border(base.border())
+                .text(base.text())
+                .textMuted(base.textMuted())
+                .accent(accentColor(base.accent()))
+                .danger(base.danger())
+                .rowHeight(base.rowHeight())
+                .radius(panelRadius())
+                .scrollbarWidth(base.scrollbarWidth())
+                .build();
+    }
+
+    private static int panelRadius() {
+        return clamp(UniTermConfig.intVal("ui.radius"), 0, 12);
+    }
+
+    /** 强调色：0=主题默认（蓝），1=绿，2=紫，3=金，4=红。 */
+    private static int accentColor(int base) {
+        return switch (UniTermConfig.enumIndex("ui.accent")) {
+            case 1 -> 0xFF4FA37A;
+            case 2 -> 0xFF8E6FC9;
+            case 3 -> 0xFFC9A24F;
+            case 4 -> 0xFFC96060;
+            default -> base;
+        };
+    }
+
+    private static int withAlpha(int argb, int alpha) {
+        final int a = Math.max(0, Math.min(255, alpha));
+        return (a << 24) | (argb & 0x00FFFFFF);
+    }
+
+    private String tr(String key, Object... args) {
+        return Component.translatable(key, args).getString();
+    }
+
+    private void perform(String action) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        lastAction = action;
+        lastActionMs = System.currentTimeMillis();
+        switch (action) {
+            case "filter_settings" -> { filterOpen = !filterOpen; if (filterOpen) ensureFilterPosition(); blurSearch(); }
+            case "filter_close" -> { filterOpen = false; filterDropId = null; }
+            case "sort_run" -> runSort(mc);
+            case "sort_stop" -> { GlobalSortService.requestStop(); message("xuniterm.ui.sort.stopped"); }
+            case "sort_deposit" -> {
+                final ContainerRecord target = selected != null ? selected : ContainerTargets.defaultTarget(mc);
+                if (target == null) { message("xuniterm.ui.take.fail", Component.literal("no_target")); return; }
+                TerminalActions.depositAll(target, done("xuniterm.ui.deposit.done"));
+            }
+            case "open_settings" -> {
+                final Screen config = UniTermClient.configScreen(modalParent());
+                if (config != null && config != modalParent()) openModal(config);
+            }
+            case "craft_clear" -> clearCraftGrid(mc);
+            case "mini_fix_screen" -> {
+                // 固定本界面：把小终端当前宿主界面加入/移出界面白名单（F4）
+                final Screen host = hostScreen();
+                if (host == null) { message("xuniterm.ui.screen.none"); return; }
+                final String id = host.getClass().getName();
+                final List<String> list = new ArrayList<>(UniTermConfig.list("mini.screens"));
+                if (list.contains(id)) {
+                    list.remove(id);
+                    UniTermConfig.setList("mini.screens", list);
+                    message("xuniterm.ui.screen.disabled", Component.literal(id));
+                } else {
+                    list.add(id);
+                    UniTermConfig.setList("mini.screens", list);
+                    message("xuniterm.ui.screen.fixed", Component.literal(id));
+                }
+                refresh();
+            }
+            case "cols_dec" -> { cols = clamp(cols - 1, 9, 20); UniTermConfig.setInt("mini.cols", cols); layout(); }
+            case "cols_inc" -> { cols = clamp(cols + 1, 9, 20); UniTermConfig.setInt("mini.cols", cols); layout(); }
+            case "rows_dec" -> { rows = clamp(rows - 1, 3, 24); UniTermConfig.setInt("mini.rows", rows); layout(); }
+            case "rows_inc" -> { rows = clamp(rows + 1, 3, 24); UniTermConfig.setInt("mini.rows", rows); layout(); }
+            case "mini_reset" -> {
+                MiniLayoutStore.reset();
+                UniTermConfig.setInt("mini.cols", 9);
+                UniTermConfig.setInt("mini.rows", 4);
+                cols = 9; rows = 4;
+                panelX = Math.max(2, this.width - (8 + cols * cell) - 8);
+                panelY = 8;
+                layout();
+            }
+            default -> { }
+        }
+    }
+
+    /** 刷新工作台状态：附近无工作台时 2×2，有工作台时 3×3；格位始终绑定附近容器空槽。 */
+    private void refreshCraftData() {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null || mini) {
+            craftTableAvailable = false;
+            craftTablePos = null;
+            craftMatch = null;
+            return;
+        }
+        final BlockPos found = CraftingService.findTable(mc);
+        final boolean available = found != null;
+        if (available != craftTableAvailable) {
+            craftTableAvailable = available;
+            layout();
+        }
+        craftTablePos = found;
+        craftMatch = CraftGridModel.match(mc);
+    }
+
+    /** 点击产物槽：从绑定容器槽精确取材料，用真实合成菜单合成一次，产物入背包。 */
+    private void takeCraftProduct() {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        craftStatus = "";
+        final boolean started = CraftGridActions.craftOnce(mc, craftSize, craftTablePos, (ok, reason, moved) -> {
+            if (!ok) {
+                craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+            } else {
+                craftStatus = "";
+            }
+            refresh();
+            refreshCraftData();
+        });
+        if (!started) craftStatus = tr("xuniterm.ui.craft.fail") + ": busy";
+        sound();
+    }
+
+    /** 清空工作台格：只解除绑定，物品本来就在容器内，不做任何「退回」。 */
+    private void clearCraftGrid(Minecraft mc) {
+        if (mini || mc.player == null) return;
+        CraftGridActions.unbindAll(mc);
+        refresh();
+        sound();
+    }
+
+    /** 终端条目拖入工作台格：先从容器取到背包，再逐个背包槽存进绑定容器槽。 */
+    private void takeEntryThenPlaceToCell(TerminalEntry entry, int craftCell) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        final int want = (int) Math.min(entry.icon == null || entry.icon.isEmpty() ? 64
+                : Math.max(1, entry.icon.getMaxStackSize()), Math.max(0L, entry.reachableCount));
+        if (want <= 0) return;
+        // 同容器直达绑定槽，不经玩家背包中转；跨容器时回退常规取放
+        final boolean direct = CraftGridActions.placeFromEntry(mc, entry,
+                craftCell / craftSize, craftCell % craftSize, want, (ok, reason, moved) -> {
+            if (!ok && !"cross_container".equals(reason)) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+            refresh();
+        });
+        if (direct) return;
+        final TerminalEntry.Source src = entry.firstUsableSource();
+        if (src == null) return;
+        TerminalActions.take(src, entry.identityKey, entry.itemId, TerminalActions.EXACT, want, false,
+                (success, reason, moved) -> {
+                    if (success && moved > 0) {
+                        placeBackpackIntoCell(mc, craftCell / craftSize, craftCell % craftSize,
+                                entry.identityKey, moved);
+                    } else {
+                        craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+                    }
+                    refresh();
+                });
+    }
+
+    private void placeBackpackIntoCell(Minecraft mc, int row, int col, String key, int remaining) {
+        if (mc == null || mc.player == null || remaining <= 0) return;
+        final int[] slot = { -1 };
+        for (int inv = 0; inv < 36; inv++) {
+            final ItemStack st = mc.player.getInventory().getItem(inv);
+            if (!st.isEmpty() && key.equals(StackIds.identityKey(st))) {
+                slot[0] = inv;
+                break;
+            }
+        }
+        if (slot[0] < 0) return;
+        final int amount = Math.min(remaining, mc.player.getInventory().getItem(slot[0]).getCount());
+        CraftGridActions.placeFromInventory(mc, row, col, slot[0], amount, (ok, reason, moved) -> {
+            if (ok && moved > 0 && remaining - moved > 0) {
+                placeBackpackIntoCell(mc, row, col, key, remaining - moved);
+            } else if (!ok) {
+                craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+            }
+            refresh();
+        });
+    }
+
+    /** 工作台格之间拖动：同容器一次隐形开箱直达目标槽；跨容器才经背包中转。 */
+    private void moveCraftCellToCell(int srcCell, int dstCell) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        final boolean direct = CraftGridActions.moveCellToCell(mc,
+                srcCell / craftSize, srcCell % craftSize, dstCell / craftSize, dstCell % craftSize,
+                (ok, reason, moved) -> {
+            if (!ok && !"cross_container".equals(reason)) craftStatus = tr("xuniterm.ui.craft.fail") + ": " + reason;
+            refresh();
+        });
+        if (direct) return;
+        final int sr = srcCell / craftSize;
+        final int sc = srcCell % craftSize;
+        final CraftGridModel.Cell src = CraftGridModel.resolve(mc, sr, sc);
+        if (src == null) return;
+        final String key = src.identityKey();
+        CraftGridActions.takeFromCell(mc, sr, sc, 0, true, (ok, reason, moved) -> {
+            if (ok && moved > 0) {
+                placeBackpackIntoCell(mc, dstCell / craftSize, dstCell % craftSize, key, moved);
+            }
+            refresh();
+        });
+    }
+
+    private void beginInvPress(double mx, double my, ItemStack icon, TerminalEntry entry, int menuSlot, int button, boolean shift) {
+        invPress = true;
+        invDrag = false;
+        invPressX = mx;
+        invPressY = my;
+        invPressEntry = entry;
+        invPressMenuSlot = menuSlot;
+        invPressCraftCell = -1;
+        invPressButton = button == 1 ? 1 : 0;
+        invPressShift = shift;
+        invPressIcon = icon == null ? ItemStack.EMPTY : icon.copy();
+        invPressIcon.setCount(1);
+        backpackDragSlots.clear();
+    }
+
+    private void resetInvPress() {
+        invPress = false;
+        invDrag = false;
+        invPressEntry = null;
+        invPressMenuSlot = -1;
+        invPressCraftCell = -1;
+        invPressButton = 0;
+        invPressShift = false;
+        invPressIcon = ItemStack.EMPTY;
+        backpackDragSlots.clear();
+    }
+
+    /** 指针持物拖动均分到真实菜单槽位：左键 floor(总量/槽数) 每格、余数留指针；右键每格 1 个。 */
+    private void distributeCarriedToMenuSlots(AbstractContainerMenu menu, List<Integer> slots, int button) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || menu == null || menu.getCarried().isEmpty()) return;
+        final ItemStack carried = menu.getCarried();
+        final String key = StackIds.identityKey(carried);
+        final int total = carried.getCount();
+        final int maxStack = carried.getMaxStackSize();
+        final int per = button == 1 ? 1 : total / slots.size();
+        if (per <= 0) return;
+        for (int slot : slots) {
+            if (menu.getCarried().isEmpty()) break;
+            if (slot < 0 || slot >= menu.slots.size()) continue;
+            if (InventoryOps.capacity(menu, slot, key, maxStack, true) <= 0) continue;
+            final int want = Math.min(per, menu.getCarried().getCount());
+            for (int k = 0; k < want && !menu.getCarried().isEmpty(); k++) {
+                MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, slot, 1, ClickType.PICKUP);
+            }
+        }
+    }
+
+    /** 指针持物拖动均分到多个终端库存条目：逐段精确存入容器，余数留指针。 */
+    private void distributeCarriedToEntries(List<Integer> indices, int button) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        final int total = PointerModel.count(mc);
+        if (total <= 0) return;
+        final int per = button == 1 ? 1 : total / indices.size();
+        if (per <= 0) return;
+        distributeCarriedToEntriesStep(indices, 0, per);
+    }
+
+    private void distributeCarriedToEntriesStep(List<Integer> indices, int pos, int per) {
+        if (pos >= indices.size() || !PointerModel.active()) { refresh(); return; }
+        final int idx = indices.get(pos);
+        if (idx < 0 || idx >= entries.size()) {
+            distributeCarriedToEntriesStep(indices, pos + 1, per);
+            return;
+        }
+        TerminalActions.storePointerExact(entries.get(idx), per, (ok, reason, moved) ->
+                distributeCarriedToEntriesStep(indices, pos + 1, per));
+    }
+
+    /**
+     * 背包内按住拖动拆分/平分（玩家背包是真实槽位，全部使用标准 PICKUP）：
+     * 左键把整堆在 原槽 + 经过槽位 之间均分；右键给经过的每个槽位各放 1 个，余量放回原槽。
+     */
+    private void splitDragAcrossBackpack(AbstractContainerMenu menu, int button) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null || menu == null || !menu.getCarried().isEmpty()) return;
+        final int source = invPressMenuSlot;
+        if (source < 0 || source >= menu.slots.size()) return;
+        final ItemStack srcStack = menu.slots.get(source).getItem();
+        if (srcStack.isEmpty()) return;
+        final String key = StackIds.identityKey(srcStack);
+        final int maxStack = srcStack.getMaxStackSize();
+        // 拿起整堆
+        MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, source, 0, ClickType.PICKUP);
+        final ItemStack carried = menu.getCarried();
+        if (carried.isEmpty() || !key.equals(StackIds.identityKey(carried))) return;
+        final List<Integer> targets = new ArrayList<>();
+        for (int slot : backpackDragSlots) {
+            if (slot == source || slot < 0 || slot >= menu.slots.size()) continue;
+            if (InventoryOps.capacity(menu, slot, key, maxStack, true) > 0) targets.add(slot);
+        }
+        if (targets.isEmpty()) {
+            MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, source, 0, ClickType.PICKUP);
+            return;
+        }
+        if (button == 1) {
+            // 右键拖动：每个经过的槽位各 1 个
+            for (int slot : targets) {
+                if (menu.getCarried().isEmpty()) break;
+                MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, slot, 1, ClickType.PICKUP);
+            }
+        } else {
+            // 左键拖动：原槽 + 经过槽位 均分
+            final int total = menu.getCarried().getCount();
+            final int per = Math.max(1, total / (targets.size() + 1));
+            for (int slot : targets) {
+                for (int k = 0; k < per && !menu.getCarried().isEmpty(); k++) {
+                    MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, slot, 1, ClickType.PICKUP);
+                }
+            }
+        }
+        if (!menu.getCarried().isEmpty()) {
+            MenuSlots.clickScreenSlot(mc, this.overlayHost, menu, source, 0, ClickType.PICKUP);
+        }
+    }
+
+    /** EMI/JEI 捕获配方后，直接填入大终端真实 2×2/3×3 合成格。 */
+    public List<TerminalEntry> viewerEntries() {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null || mc.level == null) return List.of();
+        return TerminalIndex.build(mc, "");
+    }
+
+    public static void openCraft(Minecraft mc, CraftRecipe recipe) {
+        if (mc == null || mc.player == null || recipe == null) return;
+        final Screen current = mc.screen;
+        if (current instanceof UniTermScreen us) {
+            if (!us.mini) {
+                us.pasteRecipe(recipe);
+                return;
+            }
+            pendingCraftRecipe = recipe;
+            ScreenRestorer.capture(mc);
+            RecipeViewerBridge.setTerminalContext(true);
+            mc.setScreen(new UniTermScreen(us.hostScreen(), false));
+            return;
+        }
+        pendingCraftRecipe = recipe;
+        open(mc, false);
+    }
+
+    private void nextEnum(String id, int size) {
+        UniTermConfig.setEnum(id, (UniTermConfig.enumIndex(id) + 1) % size);
+    }
+
+    private TerminalActions.Done done(String key) {
+        return (success, reason, moved) -> {
+            message(success ? key : "xuniterm.ui.take.fail", Component.literal(String.valueOf(moved)), Component.literal(reason));
+            refresh();
+        };
+    }
+
+    private void runSort(Minecraft mc) {
+        if (GlobalSortService.isPlanning() || GlobalSortService.isRunning()) {
+            message("xuniterm.ui.take.fail", Component.literal("busy"));
+            return;
+        }
+        message("xuniterm.ui.sort.planning");
+        if (!GlobalSortService.prepare(mc, plan -> {
+            if (mc.screen != this) return;
+            if (!plan.reason.isEmpty()) {
+                message("xuniterm.ui.take.fail", Component.literal(plan.reason));
+                return;
+            }
+            if (plan.noOp) {
+                message("xuniterm.ui.sort.noop");
+                return;
+            }
+            if (!plan.executable()) {
+                message("xuniterm.ui.take.fail", Component.literal("no_moves"));
+                return;
+            }
+            final Runnable run = () -> {
+                if (!GlobalSortService.execute(plan, (success, reason, moved) -> {
+                    if (success) message("xuniterm.ui.sort.done", Component.literal(String.valueOf(moved)));
+                    else message("xuniterm.ui.take.fail", Component.literal(reason));
+                    refresh();
+                })) {
+                    message("xuniterm.ui.take.fail", Component.literal("start_failed"));
+                }
+            };
+            if (!UniTermConfig.flag("sort.confirm_before_run")) {
+                run.run();
+                return;
+            }
+            openModal(new PromptScreen(modalParent(), tr("xuniterm.ui.sort.confirm"), tr("xuniterm.ui.sort.confirm.body",
+                    plan.containers, plan.moves, plan.clicks), "", false, 0, 0, false, (self, value) -> run.run()));
+        })) {
+            message("xuniterm.ui.take.fail", Component.literal("busy"));
+        }
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        syncGhost();
+        if (pendingSearchFocus) {
+            pendingSearchFocus = false;
+            focusSearch();
+        }
+        // 拖动调整行列期间不能从配置回写 cols/rows，否则每 tick 都会回滚导致乱闪
+        if (!mini && !resizingPanel) {
+            final int wantCols = clamp(UniTermConfig.intVal("terminal.grid_cols"), 9, 20);
+            final int wantRows = clamp(UniTermConfig.intVal("terminal.grid_rows"), 4, 24);
+            if (wantCols != cols || wantRows != rows) {
+                cols = wantCols;
+                rows = wantRows;
+                layout();
+            }
+        }
+        if (queryDirty && !shiftDown()) {
+            queryDirty = false;
+            final String v = search == null ? "" : search.getValue();
+            refresh();
+            updateSuggestion(v);
+        }
+        if (++refreshTicks >= 20) {
+            refreshTicks = 0;
+            if (search != null) {
+                final int before = entries.size();
+                refresh();
+                if (before != entries.size()) completionStatus = "";
+            }
+            if (!mini) refreshCraftData();
+        }
+    }
+
+    @Override
+    public void render(GuiGraphics gg, int mouseX, int mouseY, float partialTick) {
+        final Minecraft mc = this.minecraft;
+        if (mc == null || mc.player == null) return;
+        final GuiTheme t = theme();
+        final GuiDraw2D d = new GuiDraw2D(gg);
+        if (mini && !overlayAttached && this.parent != null) {
+            try {
+                this.parent.render(gg, mouseX, mouseY, partialTick);
+            } catch (Throwable ignored) {
+                // 独立小终端的底层界面不可渲染时保持透明叠层
+            }
+        }
+        lastMouseX = mouseX;
+        lastMouseY = mouseY;
+        hoveredStack = ItemStack.EMPTY;
+        hoveredExtraLines.clear();
+        if (!mini) {
+            if (UniTermConfig.flag("ui.blur")) {
+                try {
+                    com.xiuming.xcore.client.blur.ScreenBlur.render(gg, this.width, this.height,
+                            UniTermConfig.enumIndex("ui.theme") == 1 ? 1.0F : 0.0F);
+                } catch (Throwable ignored) {
+                    gg.fill(0, 0, this.width, this.height, 0xA0000000);
+                }
+            } else {
+                gg.fill(0, 0, this.width, this.height, 0xA0000000);
+            }
+        }
+        d.roundedRect(panelX, panelY, panelW, panelH, panelRadius(), t.panel());
+        d.roundedRect(panelX, panelY, panelW, 1.0F, 0.0F, t.border());
+        if (mini && rectCollapse != null) {
+            final boolean hov = rectCollapse.hit(mouseX, mouseY);
+            d.roundedRect(rectCollapse.x, rectCollapse.y, rectCollapse.w, rectCollapse.h, 2.0F, hov ? t.accent() : t.panelAlt());
+            gg.drawString(this.font, "U", rectCollapse.x + 3, rectCollapse.y + 2, t.text());
+        }
+        // 标题、左上「整理」按钮字样、搜索框文字统一落在 panelY + 9 的同一基线上
+        final int titleX = panelX + (mini ? 18 : PAD);
+        final int titleW = Math.max(10, mini ? panelW - 34 : 26);
+        final String titleText = mini ? this.title.getString() : tr("xuniterm.ui.terminal.short");
+        gg.drawString(this.font, this.font.plainSubstrByWidth(titleText, titleW), titleX, panelY + 9, t.accent());
+        if (rectClose != null) {
+            final boolean hov = rectClose.hit(mouseX, mouseY);
+            d.roundedRect(rectClose.x, rectClose.y, rectClose.w, rectClose.h, 2.0F, hov ? t.danger() : t.panelAlt());
+            gg.drawString(this.font, "x", rectClose.x + 4, rectClose.y + 2, t.text());
+        }
+        buttons.clear();
+        buttonLabels.clear();
+        buttonSlots.clear();
+        if (mini) drawMiniBar(gg, d, t, mouseX, mouseY);
+        else drawRail(gg, d, t, mouseX, mouseY);
+        hovered = entryAt(mouseX, mouseY);
+        if (hovered >= 0 && hovered < entries.size()) lastHoveredEntry = entries.get(hovered);
+        drawGrid(gg, d, t, mouseX, mouseY);
+        if (!mini) {
+            drawScrollBar(gg, d, t);
+            drawDollAndCraft(gg, d, t, mouseX, mouseY);
+            drawInventory(gg, d, t, mouseX, mouseY);
+        }
+        if (search != null) drawSearchBox(gg, d, t, mouseX, mouseY);
+        if (!mini) drawFooter(gg, t);
+        if (rectResize != null) {
+            // 老 UniTerm 风格：指向右下角的阶梯 L 形缩放手柄
+            final int rx = rectResize.x + 2;
+            final int ry = rectResize.y + 2;
+            final boolean hover = resizingPanel || rectResize.hit(mouseX, mouseY);
+            final int gripColor = hover ? t.accent() : t.textMuted();
+            for (int i = 0; i < 3; i++) {
+                final int step = i * 3;
+                gg.fill(rx + 2 + step, ry + 8, rx + 8, ry + 9, gripColor);
+                gg.fill(rx + 8, ry + 2 + step, rx + 9, ry + 9, gripColor);
+            }
+        }
+        if (search != null && !completionStatus.isEmpty()) {
+            final String status = this.font.plainSubstrByWidth(completionStatus, 26);
+            gg.drawString(this.font, status, panelX + panelW - 6 - this.font.width(status), panelY + 9, t.accent());
+        }
+        if (filterOpen) drawFilterPopup(gg, d, t, mouseX, mouseY);
+        // 即时幽灵指针 / 真实原版指针（二者不重叠绘制）
+        final ItemStack carried = MenuSlots.carried(mc);
+        if (!ghostCursor.isEmpty() && carried.isEmpty()) {
+            drawFloatingStack(gg, ghostCursor, mouseX, mouseY);
+        } else if (!carried.isEmpty()) {
+            drawFloatingStack(gg, carried, mouseX, mouseY);
+        }
+        if (invPress && invDrag && invPressIcon != null && !invPressIcon.isEmpty()) {
+            gg.renderItem(invPressIcon, mouseX - 8, mouseY - 8);
+        }
+        // 物品 Tooltip 统一使用原版 Screen.getTooltipFromItem + GuiGraphics.renderTooltip，
+        // 与旧版 UniTerm 一致；终端条目/合成产物追加的信息同样并入原生 tooltip。
+        if (!hoveredStack.isEmpty()) {
+            drawItemTooltip(gg, hoveredStack, hoveredExtraLines, mouseX, mouseY);
+            return;
+        }
+        String tip = null;
+        if (filterOpen && (filterRect().hit(mouseX, mouseY) || (filterDropRect != null && filterDropRect.hit(mouseX, mouseY)))) {
+            tip = filterTooltip(mouseX, mouseY);
+        } else {
+            final String button = buttonAt(mouseX, mouseY);
+            final String label = button == null ? null : buttonLabels.get(button);
+            if (label != null && !label.isEmpty()) tip = label;
+        }
+        if (tip != null && !tip.isEmpty()) drawCustomTooltip(gg, tip, mouseX, mouseY);
+    }
+
+    private void drawFloatingStack(GuiGraphics gg, ItemStack stack, int mouseX, int mouseY) {
+        gg.renderItem(stack, mouseX - 8, mouseY - 8);
+        if (stack.getCount() > 1) drawCountBadge(gg, mouseX - 8, mouseY - 8, 18, String.valueOf(stack.getCount()));
+    }
+
+    /** 左上角外挂工具列：只保留终端级「执行整理」（作用于所有可达容器）。 */
+    private void drawRail(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        drawIconButton(gg, d, t, new Rect(railX, panelY + 4, RAIL_BTN, CELL),
+                "整", tr("xuniterm.ui.sort_run"), "sort_run", mouseX, mouseY);
+    }
+
+    /** AE 式终端区右侧滚动条：轨道 + 按可见行数比例绘制的滑块。 */
+    private void drawScrollBar(GuiGraphics gg, GuiDraw2D d, GuiTheme t) {
+        if (rectScroll == null) return;
+        d.roundedRect(rectScroll.x(), rectScroll.y(), rectScroll.w(), rectScroll.h(), 2.0F, t.panelAlt());
+        final int totalRows = Math.max(visibleRows, (entries.size() + cols - 1) / cols);
+        if (totalRows <= visibleRows) return;
+        final int track = rectScroll.h();
+        final int thumbH = Math.max(10, track * visibleRows / totalRows);
+        final int thumbY = rectScroll.y() + (track - thumbH) * scrollRow / (totalRows - visibleRows);
+        d.roundedRect(rectScroll.x() + 1, thumbY, rectScroll.w() - 2, thumbH, 1.5F, t.textMuted());
+    }
+
+    private void drawMiniBar(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        int x = panelX + 4;
+        final int y = panelY + panelH - 20;
+        final boolean fixed = isHostScreenFixed();
+        final String[][] list = new String[][] {
+                {"终端", "open_big", tr("xuniterm.ui.open_big")},
+                {"过滤", "filter_settings", tr("xuniterm.ui.filter")},
+                {fixed ? "已固" : "固定", "mini_fix_screen", tr("xuniterm.ui.fix_screen")}
+        };
+        for (String[] item : list) {
+            drawIconButton(gg, d, t, new Rect(x, y, 30, 18), item[0], item[2], item[1], mouseX, mouseY);
+            x += 32;
+        }
+    }
+
+    private boolean isHostScreenFixed() {
+        final Screen host = hostScreen();
+        if (host == null) return false;
+        return UniTermConfig.list("mini.screens").contains(host.getClass().getName());
+    }
+
+    private void drawIconButton(GuiGraphics gg, GuiDraw2D d, GuiTheme t, Rect r, String glyph, String label, String id, int mouseX, int mouseY) {
+        final boolean hover = r.hit(mouseX, mouseY);
+        final boolean active = filterActive(id);
+        final boolean pressed = id.equals(lastAction) && System.currentTimeMillis() - lastActionMs < 220L;
+        final int fill = pressed ? t.accent()
+                : blend(t.panelAlt(), t.accent(), hover ? 0.30F : (active ? 0.20F : 0.0F));
+        d.roundedRect(r.x, r.y, r.w, r.h, 3.0F, fill);
+        if (hover || active) {
+            d.roundedRect(r.x, r.y, r.w, 1.0F, 0.0F, t.border());
+            gg.fill(r.x, r.y, r.x + 2, r.y + r.h, t.accent());
+        }
+        final int offset = Math.max(0, (r.w - this.font.width(glyph)) / 2);
+        gg.drawString(this.font, glyph, r.x + offset, r.y + (r.h - 8) / 2, t.text());
+        buttons.put(id, r);
+        buttonLabels.put(id, label);
+    }
+
+    private static int blend(int a, int b, float f) {
+        final float k = Math.max(0.0F, Math.min(1.0F, f));
+        final int ar = (a >>> 16) & 0xFF, ag = (a >>> 8) & 0xFF, ab = a & 0xFF, aa = (a >>> 24) & 0xFF;
+        final int br = (b >>> 16) & 0xFF, bg = (b >>> 8) & 0xFF, bb = b & 0xFF, ba = (b >>> 24) & 0xFF;
+        return (Math.round(aa + (ba - aa) * k) << 24)
+                | (Math.round(ar + (br - ar) * k) << 16)
+                | (Math.round(ag + (bg - ag) * k) << 8)
+                | Math.round(ab + (bb - ab) * k);
+    }
+
+    private boolean filterActive(String id) {
+        return switch (id) {
+            case "filter_settings" -> filterOpen || UniTermConfig.enumIndex("terminal.reach_filter") != 0
+                    || UniTermConfig.flag("terminal.bypass_mode");
+            default -> false;
+        };
+    }
+
+    private String buttonAt(double mx, double my) {
+        for (Map.Entry<String, Rect> e : buttons.entrySet()) {
+            if (e.getValue().hit(mx, my)) return e.getKey();
+        }
+        return null;
+    }
+
+    private void drawButton(GuiGraphics gg, GuiDraw2D d, GuiTheme t, Rect r, String label, String id, int mouseX, int mouseY) {
+        final boolean hover = r.hit(mouseX, mouseY);
+        d.roundedRect(r.x, r.y, r.w, r.h, 3.0F, hover ? blend(t.panelAlt(), t.accent(), 0.32F) : t.panelAlt());
+        final int tw = this.font.width(label);
+        gg.drawString(this.font, this.font.plainSubstrByWidth(label, r.w - 4),
+                r.x + Math.max(2, (r.w - tw) / 2), r.y + (r.h - 8) / 2, t.text());
+        buttons.put(id, r);
+        buttonLabels.put(id, label);
+    }
+
+    /** 统一的槽位背景：格子样式可配置（0=实心、1=描边、2=极简）。 */
+    private void slotBg(GuiDraw2D d, GuiTheme t, int x, int y, boolean hover) {
+        final int style = UniTermConfig.enumIndex("ui.cell_style");
+        if (style == 2) {
+            if (hover) d.roundedRect(x, y, CELL - 1, CELL - 1, 2.0F, blend(t.panelAlt(), t.accent(), 0.30F));
+            return;
+        }
+        if (style == 1) {
+            d.roundedRect(x, y, CELL - 1, CELL - 1, 2.0F, hover ? blend(t.panelAlt(), t.accent(), 0.16F) : t.panel());
+            d.roundedRect(x, y, CELL - 1, 1.0F, 0.0F, hover ? t.accent() : t.border());
+            return;
+        }
+        d.roundedRect(x, y, CELL - 1, CELL - 1, 1.5F, hover ? blend(t.panelAlt(), t.accent(), 0.30F) : t.panelAlt());
+    }
+
+    /** AE 式合成终端：护甲 + 人物模型 + 过滤/设置/副手竖列 + 合成格（护甲/副手右侧、物品栏上方）。 */
+    private void drawDollAndCraft(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        final AbstractContainerMenu menu = this.minecraft == null || this.minecraft.player == null
+                ? null : this.minecraft.player.containerMenu;
+        gg.drawString(this.font, tr("xuniterm.ui.craft"), craftGridX, dollY - 11, t.textMuted());
+        drawButton(gg, d, t, new Rect(craftGridX + craftSize * CELL - 38, dollY - 13, 38, 12),
+                tr("xuniterm.ui.craft.clear"), "craft_clear", mouseX, mouseY);
+
+        // 护甲 4 格：头盔(39)→胸甲(38)→护腿(37)→靴子(36)，左边缘与物品栏最左槽严格对齐；
+        // 渲染直接读 player inventory，避免隐形开箱会话期间护甲/副手短暂消失。
+        final List<Integer> armor = armorMenuSlots();
+        for (int row = 0; row < 4; row++) {
+            final int x = invX;
+            final int y = dollY + row * CELL;
+            final boolean hover = mouseX >= x && mouseX < x + CELL && mouseY >= y && mouseY < y + CELL;
+            slotBg(d, t, x, y, hover);
+            final int slot = row < armor.size() ? armor.get(row) : -1;
+            if (menu != null && slot >= 0) {
+                final ItemStack stack = this.minecraft.player.getInventory().getItem(39 - row);
+                if (!stack.isEmpty()) {
+                    gg.renderItem(stack, x + 1, y + 1);
+                    if (stack.getCount() > 1) drawCountBadge(gg, x, y, CELL, String.valueOf(stack.getCount()));
+                    if (hover) hoveredStack = stack;
+                }
+                buttons.put("armor:" + slot, new Rect(x, y, CELL, CELL));
+                buttonSlots.put("armor:" + slot, slot);
+                buttonLabels.put("armor:" + slot, stack.isEmpty() ? tr("xuniterm.ui.armor") : stack.getHoverName().getString());
+            }
+        }
+
+        // 人物模型黑底预览（3×4 格，与护甲同高），方法内部自行裁剪防止模型溢出
+        final int avatarW = AVATAR_COLS * CELL;
+        final int avatarH = 4 * CELL;
+        gg.fill(avatarX, avatarY, avatarX + avatarW, avatarY + avatarH, 0xFF000000);
+        if (this.minecraft.player != null) {
+            try {
+                InventoryScreen.renderEntityInInventoryFollowsMouse(gg, avatarX, avatarY,
+                        avatarW, avatarH, 30, 0.0625F,
+                        (float) mouseX, (float) mouseY, this.minecraft.player);
+            } catch (Throwable ignored) {
+                // 渲染失败时保留黑底占位，不影响终端交互
+            }
+        }
+
+        // 人物模型右侧竖列：过滤 / 设置 / 副手，18 + 9 + 18 + 9 + 18 = 72 = 4 格，均分 4 格高
+        final int sideY0 = dollY;
+        final int sideY1 = dollY + CELL + SIDE_GAP;
+        final int sideY2 = dollY + 2 * CELL + 2 * SIDE_GAP;
+        drawIconButton(gg, d, t, new Rect(sideColX, sideY0, CELL, CELL),
+                "滤", tr("xuniterm.ui.filter"), "filter_settings", mouseX, mouseY);
+        drawIconButton(gg, d, t, new Rect(sideColX, sideY1, CELL, CELL),
+                "设", tr("xuniterm.ui.settings"), "open_settings", mouseX, mouseY);
+        final boolean offHover = mouseX >= sideColX && mouseX < sideColX + CELL
+                && mouseY >= sideY2 && mouseY < sideY2 + CELL;
+        slotBg(d, t, sideColX, sideY2, offHover);
+        final int offSlot = offhandMenuSlot();
+        if (menu != null && offSlot >= 0) {
+            final ItemStack stack = this.minecraft.player.getInventory().getItem(40);
+            if (!stack.isEmpty()) {
+                gg.renderItem(stack, sideColX + 1, sideY2 + 1);
+                if (stack.getCount() > 1) drawCountBadge(gg, sideColX, sideY2, CELL, String.valueOf(stack.getCount()));
+                if (offHover) hoveredStack = stack;
+            }
+            buttons.put("offhand:" + offSlot, new Rect(sideColX, sideY2, CELL, CELL));
+            buttonSlots.put("offhand:" + offSlot, offSlot);
+            buttonLabels.put("offhand:" + offSlot, stack.isEmpty() ? tr("xuniterm.ui.offhand") : stack.getHoverName().getString());
+        }
+
+        // 2×2 / 3×3 工作台格：绑定到附近容器真实空槽，格子内容直接来自容器记录
+        for (int r = 0; r < craftSize; r++) {
+            for (int c = 0; c < craftSize; c++) {
+                final int x = craftGridX + c * CELL;
+                final int y = craftGridY + r * CELL;
+                final boolean hover = mouseX >= x && mouseX < x + CELL && mouseY >= y && mouseY < y + CELL;
+                final int cellIndex = r * craftSize + c;
+                final CraftGridModel.Cell cell = CraftGridModel.resolve(this.minecraft, r, c);
+                slotBg(d, t, x, y, hover);
+                final ItemStack stack = cell == null ? ItemStack.EMPTY
+                        : CraftGridModel.iconForIdentity(this.minecraft, cell.identityKey());
+                if (!stack.isEmpty()) {
+                    stack.setCount(cell.count());
+                    gg.renderItem(stack, x + 1, y + 1);
+                    if (cell.count() > 1) drawCountBadge(gg, x, y, CELL, String.valueOf(cell.count()));
+                    if (hover) hoveredStack = stack;
+                }
+                buttons.put("craft_slot:" + cellIndex, new Rect(x, y, CELL, CELL));
+                buttonLabels.put("craft_slot:" + cellIndex, cell == null ? "" : cell.displayName());
+            }
+        }
+        gg.drawString(this.font, "→", craftOutputX - ARROW_W - 2,
+                craftOutputY + (CRAFT_OUTPUT - 8) / 2, t.textMuted());
+        final boolean productHover = mouseX >= craftOutputX && mouseX < craftOutputX + CRAFT_OUTPUT
+                && mouseY >= craftOutputY && mouseY < craftOutputY + CRAFT_OUTPUT;
+        slotBg(d, t, craftOutputX, craftOutputY, productHover);
+        rectCraftProduct = new Rect(craftOutputX, craftOutputY, CRAFT_OUTPUT, CRAFT_OUTPUT);
+        buttons.put("craft_product", rectCraftProduct);
+        buttonLabels.put("craft_product", tr("xuniterm.ui.craft.product"));
+        if (craftMatch != null && !craftMatch.icon.isEmpty()) {
+            final ItemStack out = craftMatch.icon.copy();
+            out.setCount(Math.max(1, (int) Math.min(Integer.MAX_VALUE, craftMatch.recipe.output().count())));
+            gg.renderItem(out, craftOutputX + 1, craftOutputY + 1);
+            if (out.getCount() > 1) drawCountBadge(gg, craftOutputX, craftOutputY, CRAFT_OUTPUT, String.valueOf(out.getCount()));
+            if (productHover) {
+                hoveredStack = out;
+                hoveredExtraLines.add(tr("xuniterm.ui.craft.click_product"));
+            }
+        }
+        if (!craftStatus.isEmpty()) {
+            gg.drawString(this.font, this.font.plainSubstrByWidth(craftStatus,
+                            Math.max(40, panelX + panelW - PAD - craftGridX)),
+                    craftGridX, dollY + 4 * CELL - 9, t.textMuted());
+        }
+    }
+
+    /** 自绘搜索框：不再使用原版黑色 EditBox 边框。 */
+    private void drawSearchBox(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        final boolean focus = search.isFocused();
+        d.roundedRect(rectSearch.x(), rectSearch.y(), rectSearch.w(), rectSearch.h(), 4.0F, t.panelAlt());
+        d.roundedRect(rectSearch.x(), rectSearch.y(), rectSearch.w(), 1.0F, 0.0F, focus ? t.accent() : t.border());
+        d.roundedRect(rectSearch.x(), rectSearch.y() + rectSearch.h() - 1, rectSearch.w(), 1.0F, 0.0F,
+                focus ? t.accent() : t.border());
+        final String value = search.getValue();
+        final int tx = rectSearch.x() + 6;
+        final int ty = rectSearch.y() + 5;
+        final int maxW = rectSearch.w() - 12;
+        if (value == null || value.isEmpty()) {
+            if (!focus) {
+                gg.drawString(this.font, this.font.plainSubstrByWidth(tr("xuniterm.ui.search_hint"), maxW), tx, ty, t.textMuted());
+            }
+        } else {
+            final String shown = this.font.plainSubstrByWidth(value, maxW);
+            gg.drawString(this.font, shown, tx, ty, t.text());
+        }
+        if (focus && (System.currentTimeMillis() / 500L) % 2L == 0L) {
+            final int caretX = tx + this.font.width(this.font.plainSubstrByWidth(value == null ? "" : value, maxW));
+            gg.fill(caretX + 1, ty - 1, caretX + 2, ty + 9, t.accent());
+        }
+    }
+
+    private void drawGrid(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        final int start = scrollRow * cols;
+        for (int i = 0; i < visibleRows * cols; i++) {
+            final int index = start + i;
+            final int c = i % cols;
+            final int r = i / cols;
+            final int cx = gridX + c * cell;
+            final int cy = gridY + r * cell;
+            final boolean hover = index == hovered && index < entries.size();
+            slotBg(d, t, cx, cy, hover);
+            if (index >= entries.size()) continue;
+            final TerminalEntry entry = entries.get(index);
+            if (!entry.reachable) {
+                gg.fill(cx, cy, cx + cell - 1, cy + cell - 1, 0xA0101018);
+            }
+            if (entry.icon != null) {
+                gg.renderItem(entry.icon, cx + 1, cy + 1);
+                if (hover) {
+                    hoveredStack = entry.icon;
+                    hoveredExtraLines.addAll(entryTooltipLines(entry));
+                }
+            }
+            if (entry.favorite) gg.drawString(this.font, "*", cx + 2, cy + 2, t.accent(), true);
+            if (!entry.reachable) gg.drawString(this.font, "!", cx + cell - 8, cy + 2, 0xFFFFD45C, true);
+        }
+        for (int i = 0; i < visibleRows * cols; i++) {
+            final int index = start + i;
+            if (index >= entries.size()) break;
+            final TerminalEntry entry = entries.get(index);
+            long count = entry.totalCount;
+            if (ghostIdentity.equals(entry.identityKey)) count = Math.max(0, count - ghostSubtract);
+            final String label = count > 999 ? "999+" : String.valueOf(count);
+            drawCountBadge(gg, gridX + (i % cols) * cell, gridY + (i / cols) * cell, cell, label);
+        }
+    }
+
+    private void drawCountBadge(GuiGraphics gg, int cellLeft, int cellTop, int cellSize, String count) {
+        if (count == null || count.isEmpty()) return;
+        final int tw = this.font.width(count);
+        final float scale = Math.min(0.70F, (cellSize - 4) / (float) Math.max(1, tw));
+        final int ty = cellTop + cellSize - 8;
+        gg.pose().pushMatrix();
+        gg.pose().translate((float) (cellLeft + cellSize - 1 - tw * scale), (float) ty);
+        gg.pose().scale(scale, scale);
+        gg.fill(-1, -1, tw + 1, 9, 0xFF101018);
+        gg.drawString(this.font, count, 0, 0, 0xFFFFFFFF, true);
+        gg.pose().popMatrix();
+    }
+
+    private void drawInventory(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        gg.drawString(this.font, tr("xuniterm.ui.backpack"), invX, invY - 11, t.textMuted());
+        // 背包级「快速存入」右对齐到背包 9 列右缘；终端级「执行整理」已移到左上角外挂工具列
+        final int by = invY - BTN_H - 1;
+        drawButton(gg, d, t, new Rect(invX + 9 * CELL - BTN_W, by, BTN_W, BTN_H),
+                tr("xuniterm.ui.btn.deposit"), "sort_deposit", mouseX, mouseY);
+        for (int inv = 0; inv < 36; inv++) {
+            final int row = inv < 9 ? 3 : (inv - 9) / 9;
+            final int col = inv < 9 ? inv : (inv - 9) % 9;
+            final int x = invX + col * CELL;
+            final int y = invY + row * CELL;
+            final boolean hover = mouseX >= x && mouseX < x + CELL && mouseY >= y && mouseY < y + CELL;
+            slotBg(d, t, x, y, hover);
+            final ItemStack stack = this.minecraft.player.getInventory().getItem(inv);
+            if (!stack.isEmpty()) {
+                gg.renderItem(stack, x + 1, y + 1);
+                if (stack.getCount() > 1) drawCountBadge(gg, x, y, CELL, String.valueOf(stack.getCount()));
+                if (hover) hoveredStack = stack;
+            }
+        }
+    }
+
+    private void drawFooter(GuiGraphics gg, GuiTheme t) {
+        int count = 0;
+        int free = 0;
+        int total = 0;
+        for (ContainerRecord rec : containers) {
+            if (!ContainerTargets.reachable(this.minecraft, rec)) continue;
+            count++;
+            total += rec.containerSlots;
+            free += Math.max(0, rec.containerSlots - rec.slots.size());
+        }
+        final String text = tr("xuniterm.ui.footer.stats", count, free, total);
+        final String shown = this.font.plainSubstrByWidth(text, panelW - 12);
+        // 统计文本固定在面板左下角（容器数、剩余槽位）
+        gg.drawString(this.font, shown, panelX + PAD, panelY + panelH - 11, t.textMuted());
+    }
+
+    private void openRecipeViewer(boolean recipes) {
+        if (hovered < 0 || hovered >= entries.size()) return;
+        if (UniTermConfig.enumIndex("compat.recipe_viewer") == 0) {
+            message("xuniterm.ui.recipe_viewer.unavailable");
+            return;
+        }
+        final ItemStack icon = entries.get(hovered).icon;
+        final boolean ok = recipes ? ClientHooks.get().openRecipeViewerRecipes(icon)
+                : ClientHooks.get().openRecipeViewerUses(icon);
+        if (!ok) message("xuniterm.ui.recipe_viewer.unavailable");
+    }
+
+    /** 旧版 UniTerm 式物品 Tooltip：原版物品信息为主，数量前缀 + 终端/合成说明追加在后面。 */
+    private void drawItemTooltip(GuiGraphics gg, ItemStack stack, List<String> extraLines, int mouseX, int mouseY) {
+        if (stack == null || stack.isEmpty() || this.minecraft == null) return;
+        final List<Component> lines = new ArrayList<>(Screen.getTooltipFromItem(this.minecraft, stack));
+        if (lines.isEmpty()) return;
+        if (stack.getCount() > 1 && !lines.get(0).getString().startsWith("x")) {
+            lines.set(0, Component.literal("x" + stack.getCount() + " ").append(lines.get(0)));
+        }
+        if (extraLines != null) {
+            for (String line : extraLines) {
+                if (line != null && !line.isEmpty()) lines.add(Component.literal(line));
+            }
+        }
+        gg.setTooltipForNextFrame(this.font, lines, Optional.empty(), mouseX, mouseY);
+    }
+
+    private void drawCustomTooltip(GuiGraphics gg, String text, int mouseX, int mouseY) {
+        final String[] lines = text.split("\\n");
+        int w = 0;
+        for (String line : lines) w = Math.max(w, this.font.width(line));
+        final int h = lines.length * 10 + 4;
+        final int x = Math.max(2, Math.min(mouseX + 8, this.width - w - 10));
+        final int y = Math.max(2, Math.min(mouseY + 8, this.height - h - 4));
+        gg.pose().pushMatrix();
+        gg.fill(x, y, x + w + 6, y + h, 0xFF101018);
+        gg.fill(x, y, x + w + 6, y + 1, 0xFF3A3F5C);
+        for (int i = 0; i < lines.length; i++) {
+            gg.drawString(this.font, lines[i], x + 3, y + 2 + i * 10, 0xFFE6E9F5);
+        }
+        gg.pose().popMatrix();
+    }
+
+    /** 终端条目追加在原生物品 Tooltip 之后的来源/可达性信息。 */
+    private List<String> entryTooltipLines(TerminalEntry entry) {
+        final List<String> out = new ArrayList<>();
+        out.add(entry.itemId);
+        if (entry.favorite) out.add(tr("xuniterm.ui.favorite"));
+        final TerminalEntry.Source src = entry.firstUsableSource() != null ? entry.firstUsableSource() : entry.firstContainerSource();
+        if (src != null && src.record.nested) {
+            final StringBuilder sb = new StringBuilder(tr(src.record.nestedFromPlayer
+                    ? "xuniterm.ui.source.shulker_inventory" : "xuniterm.ui.source.shulker_container"));
+            if (!src.record.nestedFromPlayer) {
+                sb.append(" (").append(src.record.x).append(", ").append(src.record.y).append(", ").append(src.record.z).append(")  ")
+                        .append(tr("xuniterm.ui.distance", String.format(Locale.ROOT, "%.1f", src.distance)))
+                        .append(src.reachable ? "  [OK]" : "  [!]");
+            }
+            out.add(sb.toString());
+        } else if (src != null) {
+            out.add(tr("xuniterm.ui.container")
+                    + " (" + src.record.x + ", " + src.record.y + ", " + src.record.z + ")  "
+                    + tr("xuniterm.ui.distance", String.format(Locale.ROOT, "%.1f", src.distance))
+                    + (src.reachable ? "  [OK]" : "  [!]"));
+        } else {
+            out.add(tr("xuniterm.ui.inventory_source"));
+        }
+        if (entry.reachableCount > 0L && entry.totalCount > entry.reachableCount) {
+            out.add(tr("xuniterm.ui.reachable_count", entry.reachableCount));
+        }
+        return out;
+    }
+
+    private String sortModeName() {
+        final int i = UniTermConfig.enumIndex("terminal.sort_mode");
+        final TerminalSortMode[] values = TerminalSortMode.values();
+        final TerminalSortMode mode = i >= 0 && i < values.length ? values[i] : TerminalSortMode.COUNT;
+        return switch (mode) {
+            case COUNT -> tr("xuniterm.ui.sort.count");
+            case MOD_ID -> tr("xuniterm.ui.sort.mod");
+            case ITEM_ID -> tr("xuniterm.ui.sort.item");
+            case DISTANCE -> tr("xuniterm.ui.sort.distance");
+            case RECENT -> tr("xuniterm.ui.sort.recent");
+        };
+    }
+
+    // ---------------- X-Core 风格过滤小窗：下拉菜单（枚举）+ 开关（布尔） ----------------
+
+    private static final String[][] FILTER_ENUMS = new String[][] {
+            {"terminal.sort_mode", "xuniterm.opt.terminal.sort_mode.label", "5"},
+            {"terminal.reach_filter", "xuniterm.opt.terminal.reach_filter.label", "3"},
+            {"terminal.sort_count_basis", "xuniterm.opt.terminal.sort_count_basis.label", "2"}
+    };
+    private static final String[][] FILTER_BOOLS = new String[][] {
+            {"terminal.sort_ascending", "xuniterm.opt.terminal.sort_ascending.label"},
+            {"terminal.bypass_mode", "xuniterm.opt.terminal.bypass_mode.label"}
+    };
+
+    private Rect filterRect() {
+        return new Rect(filterX, filterY, FILTER_W, FILTER_H);
+    }
+
+    private void ensureFilterPosition() {
+        if (MiniLayoutStore.filterX >= 0 && MiniLayoutStore.filterY >= 0) {
+            filterX = clamp(MiniLayoutStore.filterX, 2, Math.max(2, this.width - FILTER_W - 2));
+            filterY = clamp(MiniLayoutStore.filterY, 2, Math.max(2, this.height - FILTER_H - 2));
+        } else if (filterX < 0 || filterY < 0) {
+            filterX = clamp(panelX + panelW - FILTER_W - 8, 2, Math.max(2, this.width - FILTER_W - 2));
+            filterY = clamp(panelY + 24, 2, Math.max(2, this.height - FILTER_H - 2));
+        }
+    }
+
+    private String enumLabel(String id, int index) {
+        final var schema = UniTermConfig.store() == null ? null : UniTermConfig.store().schema();
+        final var spec = schema == null ? null : schema.find(id);
+        if (spec != null && spec.enumLabel(index) != null) {
+            return Component.translatable(spec.enumLabel(index)).getString();
+        }
+        switch (id) {
+            case "terminal.sort_mode": return sortModeName();
+            case "terminal.reach_filter":
+                return switch (index) {
+                    case 1 -> tr("xuniterm.ui.filter.reachable");
+                    case 2 -> tr("xuniterm.ui.filter.unreachable");
+                    default -> tr("xuniterm.ui.filter.all");
+                };
+            case "terminal.sort_count_basis":
+                return "TOTAL".equals(UniTermConfig.enumName(id, "REACHABLE", "TOTAL"))
+                        ? tr("xuniterm.ui.basis.total") : tr("xuniterm.ui.basis.reachable");
+            default: return String.valueOf(index);
+        }
+    }
+
+    private int enumSize(String id) {
+        final var schema = UniTermConfig.store() == null ? null : UniTermConfig.store().schema();
+        final var spec = schema == null ? null : schema.find(id);
+        if (spec != null && spec.enumNames() != null) return spec.enumNames().size();
+        return switch (id) {
+            case "terminal.sort_mode" -> 5;
+            case "terminal.reach_filter" -> 3;
+            default -> 2;
+        };
+    }
+
+    private Rect dropRect(String id, int controlY) {
+        final Rect r = filterRect();
+        final int count = enumSize(id);
+        return new Rect(r.x + 112, controlY + 20, FILTER_W - 118, count * 16 + 4);
+    }
+
+    private String filterTooltip(double mx, double my) {
+        if (filterDropRect != null && filterDropRect.hit(mx, my)) return "";
+            return "";
+    }
+
+    private boolean handleFilterMouseDown(double mx, double my, int button) {
+        final Rect r = filterRect();
+        if (filterDropId != null && filterDropRect != null && filterDropRect.hit(mx, my)) {
+            final int idx = (int) ((my - filterDropRect.y()) / 16);
+            if (idx >= 0 && idx < enumSize(filterDropId)) {
+                UniTermConfig.setEnum(filterDropId, idx);
+                refresh();
+                sound();
+            }
+            filterDropId = null;
+            filterDropRect = null;
+            return true;
+        }
+        if (!r.hit(mx, my)) {
+            filterDropId = null;
+            filterDropRect = null;
+            return false;
+        }
+        if (my >= r.y && my < r.y + 22) {
+            if (r.x + r.w - 18 <= mx && mx < r.x + r.w - 4 && my >= r.y + 3 && my < r.y + 17) {
+                filterOpen = false;
+                filterDropId = null;
+                filterDropRect = null;
+                return true;
+            }
+            filterDropId = null;
+            filterDropRect = null;
+            if (button == 0) {
+                filterDragging = true;
+                filterDragDx = (int) mx - filterX;
+                filterDragDy = (int) my - filterY;
+            }
+            return true;
+        }
+        for (Map.Entry<String, Rect> e : filterRows.entrySet()) {
+            if (!e.getValue().hit(mx, my)) continue;
+            final String key = e.getKey();
+            if (key.startsWith("enum:")) {
+                final String id = key.substring(5);
+                if (filterDropId != null && filterDropId.equals(id)) {
+                    filterDropId = null;
+                    filterDropRect = null;
+                } else {
+                    filterDropId = id;
+                    filterDropRect = dropRect(id, e.getValue().y());
+                }
+            } else if (key.startsWith("bool:")) {
+                final String id = key.substring(5);
+                UniTermConfig.setBool(id, !UniTermConfig.flag(id));
+                if ("terminal.bypass_mode".equals(id) && UniTermConfig.flag(id)) message("xuniterm.ui.bypass.warn");
+                refresh();
+            }
+            sound();
+            return true;
+        }
+        filterDropId = null;
+        filterDropRect = null;
+        return true;
+    }
+
+    private void drawFilterPopup(GuiGraphics gg, GuiDraw2D d, GuiTheme t, int mouseX, int mouseY) {
+        ensureFilterPosition();
+        final Rect r = filterRect();
+        filterRows.clear();
+        // X-Core 配置风格弹窗：圆角面板 + 顶部标题栏 + 行内下拉菜单/开关
+        d.roundedRect(r.x, r.y, r.w, r.h, 6.0F, t.border());
+        d.roundedRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 5.0F, t.panel());
+        d.roundedRect(r.x + 1, r.y + 1, r.w - 2, 21.0F, 5.0F, t.panelAlt());
+        gg.drawString(this.font, tr("xuniterm.ui.filter.title"), r.x + 8, r.y + 6, t.accent());
+        final Rect close = new Rect(r.x + r.w - 18, r.y + 3, 14, 14);
+        final boolean closeHover = close.hit(mouseX, mouseY);
+        d.roundedRect(close.x, close.y, close.w, close.h, 3.0F, closeHover ? t.danger() : t.panel());
+        gg.drawString(this.font, "×", close.x + 4, close.y + 2, t.text());
+
+        int y = r.y + 26;
+        for (String[] row : FILTER_ENUMS) {
+            final String id = row[0];
+            final Rect rowRect = new Rect(r.x + 6, y, r.w - 12, 24);
+            filterRows.put("enum:" + id, rowRect);
+            gg.drawString(this.font, this.font.plainSubstrByWidth(tr(row[1]), 100), r.x + 8, y + 7, t.text());
+            final Rect ctrl = new Rect(r.x + 112, y + 2, r.w - 118, 20);
+            final boolean hover = ctrl.hit(mouseX, mouseY);
+            final boolean open = filterDropId != null && filterDropId.equals(id);
+            d.roundedRect(ctrl.x, ctrl.y, ctrl.w, ctrl.h, 5.0F, open || hover ? t.accent() : t.border());
+            d.roundedRect(ctrl.x + 1, ctrl.y + 1, ctrl.w - 2, ctrl.h - 2, 4.0F,
+                    open || hover ? blend(t.panelAlt(), t.accent(), 0.18F) : t.panelAlt());
+            final String label = enumLabel(id, UniTermConfig.enumIndex(id));
+            gg.drawString(this.font, this.font.plainSubstrByWidth(label, ctrl.w - 20),
+                    ctrl.x + 7, ctrl.y + 6, open ? t.accent() : t.text());
+            gg.drawString(this.font, "▾", ctrl.x + ctrl.w - 12, ctrl.y + 6, t.textMuted());
+            y += 26;
+        }
+        for (String[] row : FILTER_BOOLS) {
+            final String id = row[0];
+            final Rect rowRect = new Rect(r.x + 6, y, r.w - 12, 24);
+            filterRows.put("bool:" + id, rowRect);
+            final boolean on = UniTermConfig.flag(id);
+            gg.drawString(this.font, this.font.plainSubstrByWidth(tr(row[1]), 160), r.x + 8, y + 7, t.text());
+            final int tx = r.x + r.w - 38;
+            final int ty = y + 5;
+            d.roundedRect(tx, ty, 28, 14, 7.0F, on ? t.accent() : t.panelAlt());
+            d.circle(tx + 7 + 14 * (on ? 1.0F : 0.0F), ty + 7, 4.6F, on ? 0xFFFFFFFF : t.textMuted());
+            y += 26;
+        }
+
+        if (filterDropId != null) {
+            final Rect dr = dropRect(filterDropId, filterRows.get("enum:" + filterDropId).y());
+            filterDropRect = dr;
+            d.roundedRect(dr.x, dr.y, dr.w, dr.h, 5.0F, t.border());
+            d.roundedRect(dr.x + 1, dr.y + 1, dr.w - 2, dr.h - 2, 4.0F, t.panel());
+            final int count = enumSize(filterDropId);
+            final int current = UniTermConfig.enumIndex(filterDropId);
+            for (int i = 0; i < count; i++) {
+                final int iy = dr.y + i * 16;
+                final boolean hover = mouseX >= dr.x && mouseX <= dr.x + dr.w && mouseY >= iy && mouseY < iy + 16;
+                if (hover) d.roundedRect(dr.x + 2, iy + 1, dr.w - 4, 14, 3.0F, t.panelAlt());
+                gg.drawString(this.font, this.font.plainSubstrByWidth(enumLabel(filterDropId, i), dr.w - 22),
+                        dr.x + 8, iy + 4, i == current ? t.accent() : t.text());
+                if (i == current) d.circle(dr.x + dr.w - 10, iy + 8, 2.5F, t.accent());
+            }
+        } else {
+            filterDropRect = null;
+        }
+    }
+
+    @Override
+    public void onClose() {
+        requestTerminalClose();
+    }
+
+    private void requestTerminalClose() {
+        resetInvPress();
+        clearGhost();
+        CraftGridActions.unbindAll(this.minecraft);
+        onCloseDone();
+    }
+
+    private void onCloseDone() {
+        XutLog.debug("terminal onClose mini=" + mini + " overlay=" + overlayAttached);
+        if (this.minecraft == null || this.minecraft.player == null) return;
+        if (overlayAttached) {
+            MiniTerminalOverlay.closeOverlay();
+            return;
+        }
+        if (searchCapture) {
+            searchCapture = false;
+            KeyBinds.captureEnd();
+        }
+        RecipeViewerBridge.setTerminalContext(false);
+        final Minecraft mc = this.minecraft;
+        if (search != null) {
+            if (mini) lastMiniQuery = search.getValue(); else lastQuery = search.getValue();
+        }
+        if (mini && mc != null) MiniTerminalOverlay.markClosed(mc);
+        StealthBackend.cancel();
+        if (mc != null) ScreenRestorer.requestReturn(mc, this.parent);
+    }
+
+    @Override
+    public void mouseMoved(double mouseX, double mouseY) {
+        super.mouseMoved(mouseX, mouseY);
+    }
+
+    @Override
+    public void removed() {
+        clearGhost();
+        if (searchCapture) {
+            searchCapture = false;
+            KeyBinds.captureEnd();
+        }
+        super.removed();
+    }
+
+    private static boolean shiftDown() {
+        final Minecraft mc = Minecraft.getInstance();
+        return mc != null && (InputConstants.isKeyDown(mc.getWindow(), 340) || InputConstants.isKeyDown(mc.getWindow(), 344));
+    }
+
+    private static boolean controlDown() {
+        final Minecraft mc = Minecraft.getInstance();
+        return mc != null && (InputConstants.isKeyDown(mc.getWindow(), 341) || InputConstants.isKeyDown(mc.getWindow(), 345));
+    }
+
+    @Override
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        if (GlobalSortService.isPlanning() || GlobalSortService.isRunning()) return true;
+        return handleMouseDown(event.x(), event.y(), event.button()) || super.mouseClicked(event, doubleClick);
+    }
+
+    @Override
+    public boolean mouseReleased(MouseButtonEvent event) {
+        XutLog.debug("terminal mouse released " + event.x() + "," + event.y() + " button=" + event.button()
+                + " invPress=" + invPress + " drag=" + invDrag);
+        handleMouseUp(event.x(), event.y(), event.button());
+        return super.mouseReleased(event);
+    }
+
+    @Override
+    public boolean mouseDragged(MouseButtonEvent event, double dragX, double dragY) {
+        return handleDragged(event.x(), event.y(), event.button()) || super.mouseDragged(event, dragX, dragY);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double delta) {
+        if (GlobalSortService.isPlanning() || GlobalSortService.isRunning()) return true;
+        return handleScroll(mouseX, mouseY, delta) || super.mouseScrolled(mouseX, mouseY, scrollX, delta);
+    }
+
+    @Override
+    public boolean keyPressed(KeyEvent event) {
+        if (GlobalSortService.isPlanning() || GlobalSortService.isRunning()) {
+            if (event.key() == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE) {
+                GlobalSortService.requestStop();
+                message("xuniterm.ui.sort.stopping");
+            }
+            return true;
+        }
+        return handleKey(event.key(), event.modifiers()) || super.keyPressed(event);
+    }
+
+    /** 宿主容器界面转发的叠加层按键；返回 true 表示该键已被小终端消费。 */
+    public boolean overlayKeyPressed(KeyEvent event) {
+        final int action = overlayKeyAction(event.key(), event.modifiers());
+        if (action == 1) return true;
+        if (action == 2) {
+            search.keyPressed(event);
+            return true;
+        }
+        return false;
+    }
+
+    public boolean overlayCharTyped(CharacterEvent event) {
+        if (search != null && search.isFocused()) {
+            search.charTyped(event);
+            return true;
+        }
+        return false;
+    }
+}

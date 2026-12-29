@@ -1,0 +1,19 @@
+pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        mavenCentral()
+        maven { url "https://maven.fabricmc.net/" }
+        maven { url "https://neoforged.forgecdn.net/releases/" }
+        maven { url "https://mirrors4.qlu.edu.cn/bmclapi/" }
+    }
+}
+
+rootProject.name = "xuniterm-1.21.1"
+include("fabric", "neoforge")
+
+def identity = new Properties()
+def identityFile = file("../../gradle.properties")
+if (identityFile.exists()) {
+    identityFile.withInputStream { identity.load(it) }
+}
+gradle.ext.identity = identity
