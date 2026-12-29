@@ -17,6 +17,6 @@
     "fabricloader": ">=0.16.0",
     "minecraft": ">=1.21.1 <1.21.2",
     "fabric-api": "*",
-    "xcore": ">=0.21.1"
+    "xcore": ">=0.22.0"
   }
 }
